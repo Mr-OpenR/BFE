@@ -22,7 +22,7 @@ try {
     Remove-Item "$src\big.bin"; 1..200 | ForEach-Object { Set-Content "$src\f$_.txt" $_ }; New-Item -ItemType Directory "$src\in\ner" | Out-Null; Set-Content "$src\in\ner\x.txt" 'x'
     Send 4; Check 'refresh shows changes made by other programs' (Wait-For { (Get-Status) -like '202 items*' }); Select-All
     Open-Tool 8; Fill @("$box\two"); Start-Tool; Check-Note 'copy many files' '202 of 202 files copied'; Close-Tool
-    Open-Tool 9; Fill @("${letter}:\"); Start-Tool; Check-Note 'move to another drive' '202 of 202 files moved'; Close-Tool
+    Open-Tool 9; Fill @("${letter}:\"); Start-Tool; Check-Note 'move to another drive' '1 folder and 201 of 201 files moved'; Close-Tool
     Check 'the moved tree arrived and the source is empty' ((Get-ChildItem "$box\far" -Recurse -File).Count -eq 202 -and !(Get-ChildItem $src) -and (Get-Content "$box\far\in\ner\x.txt") -eq 'x')
 } finally { subst "${letter}:" /d }
 # The destination drive is gone before the copy starts.

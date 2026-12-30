@@ -45,7 +45,7 @@ try {
     Start-App $box; Send 36; Wait-For { ($script:pw = [Find]::Of($proc.Id, 'BfePrefs')) -ne [IntPtr]::Zero } | Out-Null; Start-Sleep -Milliseconds 300
     Press 'Start BFE when I sign in to Windows'; Check 'sign-in entry added' ((Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).BFE -eq "`"$app\BFE.exe`"")
     Press 'Start BFE when I sign in to Windows'; Check 'sign-in entry removed' (!(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).BFE)
-    $before = (Get-Item $dir -ErrorAction SilentlyContinue).GetValue('')
+    $k = Get-Item $dir -ErrorAction SilentlyContinue; $before = if ($k) { $k.GetValue('') }
     Press 'Open folders in BFE by default'; Check 'default action set' ((Get-Item $dir).GetValue('') -eq 'BFE' -and (Get-Item "$dir\BFE\command").GetValue('') -eq "`"$app\BFE.exe`" `"%1`"")
     Press 'Open folders in BFE by default'; Check 'default action restored' ((Get-Item $dir).GetValue('') -eq $before)
     Page 10; Press 'Add "Open in BFE" to folder menus in Windows'; Check 'menu entry removed' (!(Test-Path "$dir\BFE"))

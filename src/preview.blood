@@ -157,7 +157,7 @@ priv fn load_preview(h: u64, arr: u64) needs { Native, std.Unsafe } {
     let path = get64(out, 0)
     // Offline and cloud-only files stay where they are: previewing must not download them.
     let attrs = lo(Os.GetFileAttributesW(path))
-    if attrs == 0xFFFF_FFFF || (attrs & 0x0044_1000) != 0 {
+    if attrs == 0xFFFF_FFFF || (attrs & CLOUD_ATTRS) != 0 {
         Os.CoTaskMemFree(path)
         return
     }

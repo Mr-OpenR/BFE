@@ -27,11 +27,11 @@ settings and touch have not been tested.**
 | Open files and folders | Partial | Windows' file list | Folders auto, files no | |
 | Rename in place | Complete | Windows' file list | Auto | |
 | Cut, copy, paste | Complete | Shell verbs | Auto | |
-| Copy to, Move to with pause | Complete | `CopyFileExW`, `MoveFileExW` | Auto | Folder dates are not copied. Folder links are left out and listed. |
+| Copy to, Move to with pause | Complete | `CopyFileExW`, `MoveFileExW` | Auto | A copy gives folders new dates and no attributes, and leaves out folder links, which are listed. A move to another drive leaves out folder links too. Moving two items with the same name with "Replace" keeps only the last. |
 | Delete to the Recycle Bin | Complete | Shell verb | Auto | |
 | Permanent delete | Complete | Shell verb | Auto: asks first, and cancelling keeps the file | The final deletion itself was not automated |
 | Restore from the Recycle Bin | Partial | Undo in BFE; Recycle Bin folder in Windows' file list | Undo auto, folder no | |
-| Undo, redo | Partial | `IFileOperation` for deletions, else Windows' undo | Deletions auto | Undo of other actions often does nothing. Undoing a batch rename was not tested. |
+| Undo, redo | Partial | `IFileOperation` for deletions, else Windows' undo | Deletions auto | Undo of other actions often does nothing. A batch rename cannot be undone. |
 | Drag and drop | Partial | Windows' file list | No | Dropping on a tab is not supported |
 | Select all, invert, several files | Complete | Windows' file list | Auto | |
 | Duplicate | Complete | `IFileOperation` | Auto | |
@@ -55,7 +55,7 @@ settings and touch have not been tested.**
 | OneDrive, Network | Partial | Shell folders | No | |
 | Network paths | Partial | Shell and Win32 | Auto, on this PC's own share | No other computer was used |
 | Removable drives | Partial | Shell notifications | A vanished drive letter: auto | No USB drive was unplugged |
-| Bookmarks, session restore, start folder | Complete | Settings file | Auto | Tabs on an absent drive return once it is back |
+| Bookmarks, session restore, start folder | Complete | Settings file | Auto | Tabs on the network or on an absent drive open when selected |
 
 ## Views
 
@@ -63,7 +63,7 @@ settings and touch have not been tested.**
 |---|---|---|---|---|
 | Extra large to small icons, list, details, tiles, content | Complete | `IFolderView2` | Auto and seen | |
 | Columns, widths, order, extra metadata | Partial | Windows' file list | No | |
-| Sort and group | Partial | `IFolderView2` | No | Several sort columns: Shift+click |
+| Sort and group | Partial | Windows' file list | No | Several sort columns: Shift+click |
 | Layout remembered per folder | Partial | Windows' view settings | No | |
 
 ## Search

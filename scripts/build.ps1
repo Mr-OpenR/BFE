@@ -5,7 +5,7 @@ $repo = (Resolve-Path "$PSScriptRoot\..").Path
 Set-Location $repo
 . "$PSScriptRoot\toolchain.ps1"
 New-Item -ItemType Directory -Force $Out | Out-Null
-$Out = (Resolve-Path $Out).Path; $exe = "$Out\BFE.exe"
+$Out = (Resolve-Path -LiteralPath $Out).Path; $exe = "$Out\BFE.exe"
 blood build bfe.main -o $exe
 if ($LASTEXITCODE) { throw 'The build failed.' }
 # Tells Windows to load this program's DLLs from System32 only, never from the folder it is in,
@@ -29,6 +29,8 @@ if (!$Package) { "built $exe"; return }
 $version = [regex]::Match((Get-Content package.blood -Raw), 'version: "([^"]+)"').Groups[1].Value
 foreach ($f in 'src\setup.blood', 'src\prefs.blood', 'CHANGELOG.md') { if ((Get-Content $f -Raw) -notmatch [regex]::Escape($version)) { throw "$f does not mention version $version." } }
 Copy-Item $exe "$Out\MRS-File-Explorer-Setup.exe" -Force
+# Emptied first: a BFE that was run from here has left its settings and history beside it.
+if (Test-Path "$Out\stage\BFE") { Remove-Item -LiteralPath "$Out\stage\BFE" -Recurse -Force }
 $stage = New-Item -ItemType Directory -Force "$Out\stage\BFE"
 Copy-Item $exe "$stage\BFE.exe" -Force; [IO.File]::WriteAllBytes("$stage\LICENSES.txt", $text)
 Set-Content "$stage\portable" 'This file makes BFE keep its settings in the data folder beside it.'

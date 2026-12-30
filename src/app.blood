@@ -40,8 +40,6 @@ pub struct App {
     deleted: Vec<str> = [], restored: Vec<str> = []
     /// ID lists behind the breadcrumb buttons, outermost first.
     crumbs: Vec<u64> = []
-    /// Saved tabs on a drive or share that is away; they are saved again for the next start.
-    away: Vec<str> = []
     /// Search folders and their addresses: the shell cannot name one in a form it can open again.
     searches: Vec<Search> = []
     pv_handler: u64 = 0, pv_bitmap: u64 = 0, pv_gen: u64 = 0
@@ -188,8 +186,8 @@ priv fn run() -> u8 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
     create_chrome(h)
     retheme(h)
     if restore && !second && saved.len() > 0 { restore_tabs(h, saved, last) }
-    if folder.len() > 0 { open_tab(h, folder) } else if tab_count(h) == 0 { open_tab(h, start) }
-    if tab_count(h) == 0 { open_tab(h, "shell:MyComputerFolder") }
+    if folder.len() > 0 { open_tab(h, folder) } else if current(h).eb == 0 { open_tab(h, start) }
+    if current(h).eb == 0 { open_tab(h, "shell:MyComputerFolder") }
     if second || !restore_placement(h) { Os.ShowWindow(h, 5) }
     layout(h)
     // A window that opens behind others gets no WM_ACTIVATE.
@@ -453,19 +451,31 @@ pub fn commit_settings(h: u64) -> bool needs { Native, std.Unsafe, std.sys.Fs, s
 }
 
 priv fn restore_tabs(h: u64, saved: Vec<str>, last: u64) needs { Native, std.Unsafe } {
-    let active: u64 = 0
+    let active = std.u64.MAX
     for i in 0..saved.len() {
         let p = saved[i].clone()
+        if may_be_away(p) {
+            let name = base_name(p)
+            std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+                a.tabs.push(Tab { host: 0, eb: 0, sink: 0, cookie: 0, title: if name.len() > 0 { name.clone() } else { p.clone() }, path: p.clone() })
+            }
+            continue
+        }
         let before = tab_count(h)
         open_tab(h, p)
-        if i == last { active = sub(tab_count(h), 1) }
-        let gone = p.starts_with("\\\\") || (is_absolute(p) && stat_path(p[0..3].clone()) is .None)
-        let opened = tab_count(h) > before
-        if gone && !opened {
-            std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.away.push(p.clone()) }
-        }
+        if tab_count(h) > before && (i <= last || active == std.u64.MAX) { active = ui(h).active }
     }
     select_tab(h, active)
+}
+/// True for a place on the network or on a drive that is not there. Windows can wait most of a
+/// minute for a server that is off, so such a tab opens only when it is selected.
+priv fn may_be_away(address: str) -> bool needs { Native, std.Unsafe } {
+    let p = match search_parts(address) { .Some((_, folder)) => folder.clone(), .None => address.clone() }
+    if p.starts_with("\\\\") { return true }
+    if !is_absolute(p) { return false }
+    let root = wide(p[0..3].clone())
+    defer free(root)
+    lo(Os.GetDriveTypeW(root)) == 4 || stat_path(p[0..3].clone()) is .None
 }
 
 priv fn read_placement(h: u64) -> Vec<u64> needs { Native, std.Unsafe } {
@@ -503,7 +513,6 @@ pub fn store_session(h: u64) -> bool needs { Native, std.Unsafe, std.sys.Fs, std
     std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
         let open: Vec<str> = []
         for t in a.tabs { if t.path.len() > 0 { open.push(t.path.clone()) } }
-        for p in a.away { open.push(p.clone()) }
         a.set.tabs = move open
         a.set.active_tab = a.ui.active
         a.set.placement = move place

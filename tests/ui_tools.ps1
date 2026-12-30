@@ -54,7 +54,7 @@ Go "$box\out-zip"; Select-All
 Open-Tool 4; Fill @($src, "$box\out-7z"); Start-Tool; Check-Note 'equal folders compare equal' '4 files the same, 0 differences'
 Set-Content "$box\out-7z\one.txt" "alpha`r`nbeta 43`r`ngamma"; Set-Content "$box\out-7z\new.txt" 'n'; Start-Tool; Check-Note 'folder differences' '3 files the same, 2 differences'
 Fill @("$src\one.txt", "$box\out-7z\one.txt"); Start-Tool; Check-Note 'file differences' '*2 changed lines'; Shot 'compare' $tool; Close-Tool
-Open-Tool 9; $mv = "$box\moved"; New-Item -ItemType Directory $mv | Out-Null; Fill @($mv); Start-Tool; Check-Note 'move' '4 of 4 files moved'; Close-Tool
+Open-Tool 9; $mv = "$box\moved"; New-Item -ItemType Directory $mv | Out-Null; Fill @($mv); Start-Tool; Check-Note 'move' '2 folders and 2 of 2 files moved'; Close-Tool
 Check 'moved tree is complete and the source empty' ((Same-Tree $src $mv) -and !(Get-ChildItem "$box\out-zip"))
 $rn = "$box\ren"; New-Item -ItemType Directory $rn | Out-Null; 1..3 | ForEach-Object { Set-Content "$rn\IMG $_.jpg" $_ }
 Go $rn; Select-All; Open-Tool 5; Fill @('IMG (\d)', 'photo-${1}'); Start-Tool; Check-Note 'rename preview changes nothing' '3 files would*'

@@ -63,6 +63,16 @@ test "settings from an older version load with defaults, damaged ones do not" {
     assert decode_settings("{ broken") is .None
     let Option.Some(again) = decode_settings(std.json.encode(s)) else { assert false }
     assert again.theme == "dark"
+    let Option.Some(huge) = decode_settings("{\"tree_width\":18446744073709551615,\"preview_width\":18446744073709551615,\"preview_limit_mb\":18446744073709551615}") else { assert false }
+    assert huge.tree_width <= 10_000 && huge.preview_width <= 10_000 && huge.preview_limit_mb <= 1_048_576
+}
+
+test "plain_ends drops a return only before a line feed" {
+    for (text, want) in [("a\r\nb\r\n", "a\nb\n"), ("\r\n\r\n", "\n\n"), ("a\rb\n\r", "a\rb\n\r"), ("\n", "\n"), ("", "")] {
+        let out = std.bytes.Bytes.new()
+        plain_ends(mut out, std.bytes.of_str(text))
+        assert (out.to_str() ?? "?") == want
+    }
 }
 
 test "text for times and shares" {

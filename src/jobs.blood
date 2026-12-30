@@ -35,8 +35,8 @@ priv fn job_hash(j: Job) needs { Native, std.Unsafe } {
     let count: u64 = 0
     for p in j.paths {
         if stopped(j.ctl) { break }
-        if stat_path(p) is .Some(e) { if is_dir(e) {
-            row(j, "${e.name}\t\tThis is a folder")
+        if stat_path(p) is .Some(e) { if is_dir(e) || in_cloud(e) {
+            row(j, "${e.name}\t\t${if is_dir(e) { "This is a folder" } else { CLOUD }}")
             continue
         } }
         for alg in ["MD5", "SHA256", "SHA512"] {
@@ -55,7 +55,11 @@ priv fn job_dupes(j: Job) needs { Native, std.Unsafe } {
     let files: Vec<Entry> = []
     while next_folder(mut w) is .Some(list) {
         if stopped(j.ctl) { break }
-        for e in list { if !is_dir(e) && !e.link && e.size >= least { files.push(e.clone()) } }
+        let left: Vec<str> = []
+        for e in list { if !is_dir(e) && !e.link && e.size >= least {
+            if in_cloud(e) { left.push("${e.name}\t${parent_dir(e.path)}\t$CLOUD") } else { files.push(e.clone()) }
+        } }
+        emit(j, move left)
         if w.folders % 64 == 0 { note(j, "Listed ${many(files.len(), "file")}") }
     }
     files.sort_by({ a, b => b.size.cmp(a.size) })
@@ -156,6 +160,7 @@ priv fn job_find(j: Job) needs { Native, std.Unsafe } {
     let by_text = input(j, 2).len() > 0
     // (?m): `^` and `$` mean a line, as in other search tools.
     let Option.Some(text) = pattern_of(j, "(?m)${input(j, 2)}") else { return }
+    let ends = input(j, 2).contains("${"$"}")
     let (nw, tw): (regex.PikeWork, regex.PikeWork) = (name.work(), text.work())
     let w = Walker { todo: [input(j, 0)] }
     let (hits, seen): (u64, u64) = (0, 0)
@@ -165,8 +170,8 @@ priv fn job_find(j: Job) needs { Native, std.Unsafe } {
         for e in list {
             seen += 1
             if regex.captures(name, mut nw, e.name) is .None { continue }
-            let line = if !by_text { 0 } else if is_dir(e) { std.u64.MAX } else { find_line(j, text, mut tw, e.path) }
-            if line == UNREADABLE { out.push("${e.name}\t${parent_dir(e.path)}\tCould not be read\t\t") }
+            let line = if !by_text { 0 } else if is_dir(e) { std.u64.MAX } else if in_cloud(e) { UNREADABLE } else { find_line(j, text, mut tw, e.path, ends) }
+            if line == UNREADABLE { out.push("${e.name}\t${parent_dir(e.path)}\t${if in_cloud(e) { CLOUD } else { "Could not be read" }}\t\t") }
             if line >= UNREADABLE { continue }
             hits += 1
             out.push("${e.name}\t${parent_dir(e.path)}\t${if is_dir(e) { "" } else { size_text(e.size) }}\t${stamp_text(e.modified)}\t${if line == 0 { "" } else { "$line" }}")
@@ -178,8 +183,19 @@ priv fn job_find(j: Job) needs { Native, std.Unsafe } {
 }
 
 const UNREADABLE: u64 = 0xFFFF_FFFF_FFFF_FFFE
+/// Copies `d` with Windows' line ends made plain: `$` in the regex engine stops only before `\n`.
+pub fn plain_ends(mut out: std.bytes.Bytes, d: [u8]) {
+    let from: u64 = 0
+    for i in 1..d.len { if d[i] == '\n' && d[i - 1] == '\r' {
+        out.push_bytes(d[from..(i - 1)])
+        from = i
+    } }
+    out.push_bytes(d[from..d.len])
+}
+
 /// The first matching line's number, `MAX` for none or `UNREADABLE`. Files with a NUL byte near the start are binary.
-priv fn find_line(j: Job, p: regex.Pike, mut w: regex.PikeWork, path: str) -> u64 needs { Native, std.Unsafe } {
+/// `ends`: the pattern asks for the end of a line.
+priv fn find_line(j: Job, p: regex.Pike, mut w: regex.PikeWork, path: str, ends: bool) -> u64 needs { Native, std.Unsafe } {
     let f = match open_read(path) { .Ok(v) => v, .Err(_) => return UNREADABLE }
     defer Os.CloseHandle(f)
     let buf = zalloc(BLOCK)
@@ -195,9 +211,12 @@ priv fn find_line(j: Job, p: regex.Pike, mut w: regex.PikeWork, path: str) -> u6
         // Search whole lines only; the unfinished last one waits for the next block.
         let end = d.len
         if n > 0 && d.len < BLOCK * 8 { while end > 0 && d[end - 1] != '\n' { end -= 1 } }
-        let at = regex.find_first_bytes(p, mut w, d[0..end], 0)
-        let stop = match at { .Some(s) => s.lo, .None => end }
-        for i in 0..stop { if d[i] == '\n' { line += 1 } }
+        let plain = std.bytes.Bytes.new()
+        if ends { plain_ends(mut plain, d[0..end]) }
+        let t = if ends { plain.view_of() } else { d[0..end] }
+        let at = regex.find_first_bytes(p, mut w, t, 0)
+        let stop = match at { .Some(s) => s.lo, .None => t.len }
+        for i in 0..stop { if t[i] == '\n' { line += 1 } }
         if at is .Some(_) { return line }
         if n == 0 || stopped(j.ctl) { return std.u64.MAX }
         let rest = std.bytes.Bytes.new()
@@ -215,6 +234,7 @@ priv fn job_compare(j: Job) needs { Native, std.Unsafe, std.sys.Fs } {
 
 /// Whether two files hold the same bytes, by size and then SHA-256.
 priv fn verdict(j: Job, a: Entry, b: Entry) -> str needs { Native, std.Unsafe } {
+    if in_cloud(a) || in_cloud(b) { return CLOUD }
     if a.size != b.size { return "Different" }
     match (hash_file(a.path, "SHA256", j.ctl), hash_file(b.path, "SHA256", j.ctl)) {
         (.Ok(x), .Ok(y)) => if x == y { "Same" } else { "Different" }
@@ -226,7 +246,7 @@ const TEXT_MAX: u64 = 8_388_608
 priv fn compare_files(j: Job, a: Entry, b: Entry) needs { Native, std.Unsafe, std.sys.Fs } {
     let v = verdict(j, a, b)
     emit(j, ["$v\tContent\t${size_text(a.size)}\t${size_text(b.size)}", "\tModified\t${stamp_text(a.modified)}\t${stamp_text(b.modified)}"])
-    note(j, if v == "Same" { "The files are identical" } else if v == "Different" { "The files are different" } else { "A file could not be read" })
+    note(j, if v == "Same" { "The files are identical" } else if v == "Different" { "The files are different" } else if v == CLOUD { "A file is only in the cloud. Open it to download it first" } else { "A file could not be read" })
     if v != "Different" || a.size > TEXT_MAX || b.size > TEXT_MAX { return }
     let (x, y) = try { (std.sys.Fs.read_text(a.path)?, std.sys.Fs.read_text(b.path)?) } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => {
@@ -252,7 +272,7 @@ priv fn compare_folders(j: Job, left: str, right: str) needs { Native, std.Unsaf
     let (a, b) = (bare(left), bare(right))
     let w = Walker { todo: [a.clone()] }
     let seen: std.Set<str> = std.Set.new<str>()
-    let (same, other): (u64, u64) = (0, 0)
+    let (same, other, cloud): (u64, u64, u64) = (0, 0, 0)
     while next_folder(mut w) is .Some(list) {
         if stopped(j.ctl) { break }
         for e in list {
@@ -266,7 +286,7 @@ priv fn compare_folders(j: Job, left: str, right: str) needs { Native, std.Unsaf
                 }
             }
             if line.len() > 0 {
-                other += 1
+                if line.starts_with(CLOUD) { cloud += 1 } else { other += 1 }
                 row(j, line)
             } else if !is_dir(e) { same += 1 }
         }
@@ -282,7 +302,7 @@ priv fn compare_folders(j: Job, left: str, right: str) needs { Native, std.Unsaf
             row(j, "Only on the right\t$rel\t\t${size_text(e.size)}")
         }
     }
-    finish(j, r, "${many(same, "file")} the same, ${many(other, "difference")}")
+    finish(j, r, "${many(same, "file")} the same, ${many(other, "difference")}${if cloud > 0 { ", $cloud only in the cloud and not compared" } else { "" }}")
 }
 
 /// Whether Windows allows `name` for a file.
@@ -370,7 +390,7 @@ priv fn job_rename(j: Job) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env }
     let done: u64 = 0
     for c in plan { if stat_path(join(parent_dir(c.path), c.new)) is .Some(_) { done += 1 } }
     log_line("Renamed $done of ${many(plan.len(), "item")}")
-    note(j, if hr_ok(hr) && done == plan.len() { "${many(done, "file")} renamed. Ctrl+Z in the main window undoes it." } else { "$done of ${plan.len()} renamed: ${error_text(hr)}" })
+    note(j, if hr_ok(hr) && done == plan.len() { "${many(done, "file")} renamed" } else { "$done of ${plan.len()} renamed: ${error_text(hr)}" })
 }
 
 const DRIVE_TYPES: [str; 7] = ["Unknown", "Not available", "Removable", "Local disk", "Network", "Optical", "RAM disk"]

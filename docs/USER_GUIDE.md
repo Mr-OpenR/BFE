@@ -3,6 +3,7 @@
 ## The window
 
 - **Tabs** run along the top. Middle-click closes a tab. BFE reopens your tabs at the next start.
+  A tab on the network, or on a drive that is not there, opens when you select it.
 - **Address bar:** select a part of the path to go there, or press `Ctrl+L` and type a path, a network
   path such as `\\server\share`, or a name such as `shell:Downloads`.
 - **Navigation pane:** Home, Quick access, OneDrive, This PC, drives, network and Recycle Bin.
@@ -11,7 +12,7 @@
 - **Preview pane:** `Alt+P`. Files are previewed by the handlers installed in Windows, never run.
 - **Status bar:** item count, selection, size and free space.
 
-**View** holds layouts, sorting and grouping. **Tools** holds the windows below. **Bookmarks** keeps
+**View** holds layouts. **Tools** holds the windows below. **Bookmarks** keeps
 folders you add with `Ctrl+B`. **More** holds everything else.
 
 ## Search
@@ -33,6 +34,8 @@ inside files in indexed folders; elsewhere use **Find with a regular expression*
 ## Tools
 
 Select files first where a tool needs them. Every tool runs in its own window; you can keep working.
+Hashes, duplicates, Compare and text searches list files that are only in the cloud, such as OneDrive's,
+and do not download them.
 
 | Tool | What it does |
 |---|---|
@@ -51,7 +54,7 @@ Select files first where a tool needs them. Every tool runs in its own window; y
 ## Undo
 
 `Ctrl+Z` brings back files you just deleted, and `Ctrl+Y` deletes them again. For other actions BFE asks
-Windows to undo them, which does not always work from inside BFE. `Shift+Delete` cannot be undone.
+Windows to undo them, which does not always work from inside BFE. A batch rename and `Shift+Delete` cannot be undone.
 
 ## Closing during a copy
 

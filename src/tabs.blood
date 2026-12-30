@@ -58,7 +58,8 @@ priv fn make_view(h: u64) -> Option<View> needs { Native, std.Unsafe } {
 /// Replaces every tab's view, because a shell view keeps the theme it was created with. The old
 /// ones go first: the shell shares one style between all views that are open.
 pub fn renew_views(h: u64) needs { Native, std.Unsafe } {
-    let n = tab_count(h)
+    let open = std.hot.with_box<App, Vec<bool>>(app_box(h)) { a => a.tabs.map({ t => t.eb != 0 }) }
+    let n = open.len()
     for i in 0..n {
         let old = std.hot.with_box_mut<App, Tab>(app_box(h)) { mut a =>
             let t = a.tabs[i].clone()
@@ -70,6 +71,7 @@ pub fn renew_views(h: u64) needs { Native, std.Unsafe } {
         free_tab(old)
     }
     for i in 0..n {
+        if !open[i] { continue }
         let Option.Some(v) = make_view(h) else { return }
         let pidl = std.hot.with_box_mut<App, u64>(app_box(h)) { mut a =>
             a.tabs[i].host = v.host
@@ -89,6 +91,7 @@ pub fn renew_views(h: u64) needs { Native, std.Unsafe } {
 pub fn select_tab(h: u64, i: u64) needs { Native, std.Unsafe } {
     if i >= tab_count(h) { return }
     let old = current(h)
+    let waiting = fill_tab(h, i)
     std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
         a.ui.active = i
         a.ui.sel_mark = 0
@@ -99,9 +102,25 @@ pub fn select_tab(h: u64, i: u64) needs { Native, std.Unsafe } {
     Os.ShowWindow(now.host, 5)
     rebuild_bar(h)
     focus_view(h)
+    if waiting { refresh(h) }
+}
+
+/// Gives a restored tab that was left closed its file view. False when it already has one.
+priv fn fill_tab(h: u64, i: u64) -> bool needs { Native, std.Unsafe } {
+    let has_view = std.hot.with_box<App, bool>(app_box(h)) { a => a.tabs[i].eb != 0 }
+    if has_view { return false }
+    let Option.Some(v) = make_view(h) else { return false }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.tabs[i].host = v.host
+        a.tabs[i].eb = v.eb
+        a.tabs[i].sink = v.sink
+        a.tabs[i].cookie = v.cookie
+    }
+    true
 }
 
 priv fn free_tab(t: Tab) needs { Native, std.Unsafe } {
+    if t.eb == 0 { return }
     com2(t.eb, 10, t.cookie)
     com1(t.eb, 4)
     release(t.eb)
@@ -290,6 +309,8 @@ pub fn go_up(h: u64) needs { Native, std.Unsafe } {
 pub fn view_as(h: u64, iid: str) -> u64 needs { Native, std.Unsafe } { com_get(current(h).eb, 17, iid) }
 
 pub fn refresh(h: u64) needs { Native, std.Unsafe } {
+    // Nothing has opened in this tab yet, so try its address again.
+    if current(h).eb != 0 && current_pidl(h) == 0 { return go_to(h, current_path(h)) }
     let v = view_as(h, IID_SHELL_VIEW)
     defer release(v)
     if v != 0 { let _ = com1(v, 8) }

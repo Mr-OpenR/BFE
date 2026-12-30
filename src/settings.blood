@@ -67,7 +67,12 @@ pub fn data_dir() -> str needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
 pub fn user_dir() -> str needs { Native, std.Unsafe, std.sys.Env } { "${std.sys.Env.var("APPDATA") ?? exe_dir()}\\BFE" }
 
 pub fn decode_settings(text: str) -> Option<Settings> {
-    try { Option<Settings>.Some(std.json.decode<Settings>(text)?) } catch { std.json.Bad { .. } => .None }
+    let s = std.json.decode<Settings>(text) catch { std.json.Bad { .. } => return .None }
+    // A damaged or edited file can hold any number; these three are multiplied, and would overflow.
+    s.tree_width = std.num.min(s.tree_width, 10_000)
+    s.preview_width = std.num.min(s.preview_width, 10_000)
+    s.preview_limit_mb = std.num.min(s.preview_limit_mb, 1_048_576)
+    .Some(s)
 }
 
 /// Reads the settings. A file that does not parse is kept as `settings.bad.json`, not overwritten.

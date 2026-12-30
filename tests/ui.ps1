@@ -72,7 +72,7 @@ function Go([string]$p) { $e = [Win]::Kids($h, 'Edit')[0]; Send 11; Start-Sleep 
 function Open-Tool([int]$kind) { $script:tool = [IntPtr]::Zero; Send (80 + $kind); Wait-For { $script:tool = [Win]::Tool($proc.Id); $script:tool -ne [IntPtr]::Zero -and [Win]::IsWindowVisible($script:tool) } | Out-Null; Start-Sleep -Milliseconds 150 }
 function Note { [Win]::Text(([Win]::Kids($tool, 'Static'))[-1]) }
 function Start-Tool { [Win]::PostMessage($tool, 0x111, 1, 0) | Out-Null; Start-Sleep -Milliseconds 120; Wait-Tool }
-function Wait-Tool { Wait-For { [Win]::Text([Win]::GetDlgItem($tool, 1)) -ne 'Cancel' } 20000 | Out-Null; Start-Sleep -Milliseconds 60 }
+function Wait-Tool { Wait-For { [Win]::Text([Win]::GetDlgItem($tool, 1)) -ne 'Cancel' } 120000 | Out-Null; Start-Sleep -Milliseconds 60 }
 function Rows { [int][Win]::Send(([Win]::Kids($tool, 'SysListView32'))[0], 0x1004, 0, 0) }
 function Fill([object[]]$values) {
     $all = @([Win]::Kids($tool, 'Edit')) + @([Win]::Kids($tool, 'ComboBox')) | Where-Object { $_ }

@@ -11,16 +11,18 @@ $root = Join-Path $env:TEMP ('bfe-inst-' + [guid]::NewGuid().ToString('N').Subst
 $was = $env:LOCALAPPDATA, $env:APPDATA, $env:TEMP
 $env:LOCALAPPDATA = "$root\Local"; $env:APPDATA = "$root\Roaming"; $env:TEMP = "$root\Temp"
 $dir = "$root\Local\Programs\BFE"
+# What opens a folder by default, or nothing. A new Windows account does not have this key.
+function Get-Action { $k = Get-Item "$cls\Directory\shell" -ErrorAction SilentlyContinue; if ($k) { $k.GetValue('') } }
 function Run([string]$exe, [string]$arguments) { $p = Start-Process $exe $arguments -PassThru; $null = $p.Handle; if (!$p.WaitForExit(40000)) { $p.Kill(); return 'timeout' }; $p.ExitCode }
 function Open-Bfe([string]$exe) { $p = Start-Process $exe -PassThru -RedirectStandardError "$root\err.txt"; $null = $p.Handle; $end = (Get-Date).AddSeconds(8); while ((Get-Date) -lt $end) { $p.Refresh(); if ($p.MainWindowHandle -ne 0) { break }; Start-Sleep -Milliseconds 100 }; Start-Sleep -Milliseconds 700; $p }
 try {
-    $before = (Get-Item "$cls\Directory\shell" -ErrorAction SilentlyContinue).GetValue('')
+    $before = Get-Action
     Check 'silent install' ((Run $Setup '--silent desktop=1 startup=1') -eq 0)
     Check 'program and licences in place' ((Test-Path "$dir\BFE.exe") -and (Get-Content "$dir\LICENSES.txt" -Raw) -match 'MIT License')
     Check 'shortcuts' ((Test-Path $start) -and (Test-Path $desk) -and (New-Object -ComObject WScript.Shell).CreateShortcut($start).TargetPath -eq "$dir\BFE.exe")
     $u = Get-ItemProperty $key; Check 'listed in Installed apps' ($u.DisplayName -eq 'BFE File Explorer' -and $u.InstallLocation -eq $dir -and $u.EstimatedSize -gt 500)
     Check 'folder menu added' ((Get-Item "$cls\Directory\shell\BFE\command").GetValue('') -eq "`"$dir\BFE.exe`" `"%1`"")
-    Check 'default action untouched' ((Get-Item "$cls\Directory\shell").GetValue('') -eq $before)
+    Check 'default action untouched' ((Get-Action) -eq $before)
     $p = Open-Bfe "$dir\BFE.exe"; Check 'installed program starts' ($p.MainWindowHandle -ne 0)
     # Upgrade while it is running, with settings already there.
     Check 'upgrade closes BFE and succeeds' ((Run $Setup '--silent') -eq 0 -and $p.WaitForExit(1000))
@@ -30,7 +32,7 @@ try {
     Check 'opening folders by default can be chosen' ((Run $Setup '--silent default=1') -eq 0 -and (Get-Item "$cls\Directory\shell").GetValue('') -eq 'BFE')
     Check 'silent uninstall' ((Run "$dir\BFE.exe" '--uninstall --silent') -eq 0)
     Check 'program folder, shortcuts and entries are gone' (!(Test-Path $dir) -and !(Test-Path $start) -and !(Test-Path $desk) -and !(Test-Path $key))
-    Check 'folder menus are as before' (!(Test-Path "$cls\Directory\shell\BFE") -and !(Test-Path "$cls\Drive\shell\BFE") -and !(Test-Path "$cls\Directory\Background\shell\BFE") -and (Get-Item "$cls\Directory\shell" -ErrorAction SilentlyContinue).GetValue('') -eq $before)
+    Check 'folder menus are as before' (!(Test-Path "$cls\Directory\shell\BFE") -and !(Test-Path "$cls\Drive\shell\BFE") -and !(Test-Path "$cls\Directory\Background\shell\BFE") -and (Get-Action) -eq $before)
     Check 'sign-in entry is gone' (!(Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).BFE)
     Check 'settings are kept unless asked' (Test-Path "$root\Roaming\BFE\settings.json")
     Check 'reinstall, then remove with settings' ((Run $Setup '--silent') -eq 0 -and (Run "$dir\BFE.exe" '--uninstall --silent --remove-settings') -eq 0 -and !(Test-Path "$root\Roaming\BFE"))

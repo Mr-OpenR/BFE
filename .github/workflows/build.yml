@@ -28,8 +28,13 @@ jobs:
       - name: Type-check, lint and unit tests
         run: scripts\check.ps1
       - name: Interface tests
+        # Windows PowerShell, as on a PC, and a temporary folder without a shortened name such as RUNNER~1.
+        shell: powershell
+        env: { TEMP: '${{ runner.temp }}', TMP: '${{ runner.temp }}' }
         run: scripts\test.ps1
       - name: Install, upgrade, uninstall and portable tests
+        shell: powershell
+        env: { TEMP: '${{ runner.temp }}', TMP: '${{ runner.temp }}' }
         run: tests\install.ps1 -Setup (Resolve-Path dist\MRS-File-Explorer-Setup.exe) -Zip (Resolve-Path dist\*-portable.zip)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -49,9 +49,9 @@ pub fn copy_progress(_total: u64, done: u64, _ss: u64, _sd: u64, _n: u64, _why: 
 struct Item { from: str, to: str, dir: bool, size: u64, link: bool }
 
 /// Lists everything to copy, folders before their contents.
-priv fn plan_copy(j: Job, dest: str, mut failed: Vec<str>) -> Vec<Item> needs { Native, std.Unsafe } {
+priv fn plan_copy(j: Job, paths: Vec<str>, dest: str, mut failed: Vec<str>) -> Vec<Item> needs { Native, std.Unsafe } {
     let plan: Vec<Item> = []
-    for p in j.paths {
+    for p in paths {
         let Option.Some(top) = stat_path(p) else {
             failed.push("${base_name(p)}\tNo longer exists")
             continue
@@ -106,7 +106,58 @@ pub fn make_dir(path: str) -> u64 needs { Native, std.Unsafe } {
 priv fn remove_dir(path: str) -> u64 needs { Native, std.Unsafe } {
     let w = wide(long_path(path))
     defer free(w)
-    if lo(Os.RemoveDirectoryW(w)) != 0 { 0 } else { last_error() }
+    if lo(Os.RemoveDirectoryW(w)) != 0 { return 0 }
+    let code = last_error()
+    let had = lo(Os.GetFileAttributesW(w))
+    // Windows refuses to remove a read-only folder.
+    if code != 5 || had == 0xFFFF_FFFF || (had & 1) == 0 || lo(Os.SetFileAttributesW(w, 0x80)) == 0 { return code }
+    if lo(Os.RemoveDirectoryW(w)) != 0 { return 0 }
+    code = last_error()
+    let _ = Os.SetFileAttributesW(w, had)
+    code
+}
+
+/// A folder whose contents are being moved. `info` holds its attributes and dates from before that,
+/// or 0 when the destination folder was already there and keeps its own.
+struct Emptied { from: str, to: str, info: u64 }
+
+priv fn folder_info(path: str) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    let info = zalloc(40)
+    if lo(Os.GetFileAttributesExW(w, 0, info)) != 0 { return info }
+    free(info)
+    0
+}
+/// Gives a new folder the dates and the read-only, hidden, system and archive attributes in `info`.
+priv fn dress_folder(path: str, info: u64) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    let f = Os.CreateFileW(w, 0x100, 7, 0, 3, 0x0200_0000, 0)
+    if f == std.u64.MAX { return last_error() }
+    let code = if lo(Os.SetFileTime(f, info + 4, 0, info + 20)) != 0 { 0 } else { last_error() }
+    Os.CloseHandle(f)
+    if code != 0 { return code }
+    if lo(Os.SetFileAttributesW(w, 0x10 | (get32(info, 0) & 0x27))) != 0 { 0 } else { last_error() }
+}
+/// Ends the move of folders whose contents have gone, innermost first.
+priv fn finish_folders(j: Job, move list: Vec<Emptied>, mut t: Tally) needs { Native, std.Unsafe } {
+    list.reverse()
+    for d in list {
+        let code = remove_dir(d.from)
+        // 145: files that were skipped or failed are still inside, and are listed themselves.
+        if code != 0 && code != 145 {
+            t.failed += 1
+            row(j, "${base_name(d.from)}\tMoved, but the empty folder stays: ${error_text(code)}\t\t${d.from}")
+        }
+        if d.info == 0 { continue }
+        let lost = dress_folder(d.to, d.info)
+        if lost != 0 {
+            t.failed += 1
+            row(j, "${base_name(d.from)}\tMoved without its dates and attributes: ${error_text(lost)}\t\t${d.to}")
+        }
+        free(d.info)
+    }
 }
 
 /// Copies one file to a temporary name and renames it into place: 0 or a Win32 error.
@@ -210,8 +261,15 @@ pub fn job_transfer(j: Job, moving: bool) needs { Native, std.Unsafe, std.sys.Fs
     }
     let state = zalloc(STATE)
     defer free(state)
-    let failed: Vec<str> = []
-    let plan = plan_copy(j, dest, mut failed)
+    let (failed, rest): (Vec<str>, Vec<str>) = ([], [])
+    let whole: u64 = 0
+    for p in j.paths {
+        if moving && !stopped(j.ctl) && move_folder(p, dest) {
+            whole += 1
+            row(j, "${base_name(p)}\tDone\t\t${join(dest, base_name(p))}")
+        } else { rest.push(p.clone()) }
+    }
+    let plan = plan_copy(j, rest, dest, mut failed)
     let (total, count): (u64, u64) = (0, 0)
     for i in plan { if !i.dir {
         total += i.size
@@ -227,13 +285,21 @@ pub fn job_transfer(j: Job, moving: bool) needs { Native, std.Unsafe, std.sys.Fs
     if !room_for(dest, total) && !(moving && same_volume(j.paths[0], dest)) { return note(j, "There is not enough free space: ${size_text(total)} are needed") }
     run_plan(j, move plan, moving, rule, state, mut t)
     let verb = if moving { "moved" } else { "copied" }
-    let rest = "${if t.skipped > 0 { ", ${t.skipped} skipped" } else { "" }}${if t.failed > 0 { ", ${t.failed} failed" } else { "" }}"
-    let summary = "${t.files} of ${many(count, "file")} $verb$rest"
+    let extra = "${if t.skipped > 0 { ", ${t.skipped} skipped" } else { "" }}${if t.failed > 0 { ", ${t.failed} failed" } else { "" }}"
+    let folders = if whole == 0 { "" } else if count == 0 { many(whole, "folder") } else { "${many(whole, "folder")} and " }
+    let summary = "$folders${if whole > 0 && count == 0 { "" } else { "${t.files} of ${many(count, "file")}" }} $verb$extra"
     let halted = stopped(j.ctl)
     log_line("$summary to $dest${if halted { " (stopped)" } else { "" }}")
     note(j, if halted { "Stopped. $summary. Start again with \"Skip\" to finish the rest." } else { summary })
 }
 
+/// Moves a folder or folder link in one step, which keeps everything in it as it is. False when that
+/// is not possible: the name is taken, the drives differ or something in it is in use.
+priv fn move_folder(path: str, dest: str) -> bool needs { Native, std.Unsafe } {
+    let Option.Some(e) = stat_path(path) else { return false }
+    let to = join(dest, e.name)
+    is_dir(e) && stat_path(to) is .None && move_path(path, to, 0) == 0
+}
 priv fn same_volume(a: str, b: str) -> bool {
     a.len() > 2 && b.len() > 2 && a.byte(1) == ':' && std.text.ascii_lower_str(a[0..2].clone()) == std.text.ascii_lower_str(b[0..2].clone())
 }
@@ -270,15 +336,21 @@ priv fn resolve(to: str, rule: str) -> Option<(str, bool)> needs { Native, std.U
 
 priv fn run_plan(j: Job, move plan: Vec<Item>, moving: bool, rule: str, state: u64, mut t: Tally) needs { Native, std.Unsafe } {
     let done: u64 = 0
-    let emptied: Vec<str> = []
+    let emptied: Vec<Emptied> = []
     for i in plan {
-        if stopped(j.ctl) { return }
+        if stopped(j.ctl) { break }
         if i.dir {
+            if i.link && moving && move_folder(i.from, parent_dir(i.to)) {
+                row(j, "${base_name(i.from)}\tDone\t\t${i.to}")
+                continue
+            }
+            let info = if moving && !i.link && stat_path(i.to) is .None { folder_info(i.from) } else { 0 }
             let code = if i.link { 0 } else { make_dir(i.to) }
             if i.link || code != 0 {
                 t.failed += 1
                 row(j, "${base_name(i.from)}\t${if i.link { "Folder link left out" } else { error_text(code) }}\t\t${i.to}")
-            } else if moving { emptied.push(i.from.clone()) }
+                if info != 0 { free(info) }
+            } else if moving && !same_file(i.from, i.to) { emptied.push(Emptied { from: i.from.clone(), to: i.to.clone(), info: info }) }
             continue
         }
         put64(state, 8, done)
@@ -295,14 +367,12 @@ priv fn run_plan(j: Job, move plan: Vec<Item>, moving: bool, rule: str, state: u
             continue
         }
         let code = move_or_copy(j, i, to, replace, moving, state)
-        if code == 1235 || (code != 0 && stopped(j.ctl)) { return }
+        if code == 1235 || (code != 0 && stopped(j.ctl)) { break }
         if code == 0 { t.files += 1 } else { t.failed += 1 }
         put64(state, 48, t.files)
         row(j, "${base_name(i.from)}\t${if code > COPIED { "Copied, but the original stays: ${error_text(code - COPIED)}" } else if code != 0 { "Failed: ${error_text(code)}" } else if replace { "Replaced" } else { "Done" }}\t${size_text(i.size)}\t$to")
     }
-    // Innermost first. A folder still holding skipped files stays.
-    emptied.reverse()
-    for d in emptied { let _ = remove_dir(d) }
+    finish_folders(j, move emptied, mut t)
 }
 
 priv fn move_or_copy(j: Job, i: Item, to: str, replace: bool, moving: bool, state: u64) -> u64 needs { Native, std.Unsafe } {

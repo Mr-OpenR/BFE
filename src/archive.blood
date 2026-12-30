@@ -78,11 +78,24 @@ pub fn job_unpack(j: Job) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } 
     let Option.Some(l) = open_lib() else { return note(j, "This version of Windows has no archive library") }
     let mode = input(j, 1)
     if mode == "Extract" && !is_absolute(input(j, 0)) { return note(j, "Enter the full path of the folder to extract to") }
+    let dest = input(j, 0)
+    let (files, bytes, trouble): (u64, u64, u64) = (0, 0, 0)
     for p in j.paths {
         if stopped(j.ctl) { return note(j, "Stopped") }
-        let folder = if j.paths.len() > 1 { join(input(j, 0), archive_stem(base_name(p))) } else { input(j, 0) }
-        read_archive(j, l, p, mode, folder)
+        let folder = if j.paths.len() > 1 { join(dest, archive_stem(base_name(p))) } else { input(j, 0) }
+        let c = read_archive(j, l, p, mode, folder)
+        files += c.files
+        bytes += c.bytes
+        trouble += c.trouble
+        if stopped(j.ctl) { return note(j, "Stopped after ${many(files, "file")}") }
     }
+    let end = if trouble > 0 { many(trouble, "problem") } else { "no problems" }
+    if mode == "List" { return note(j, "${many(files, "item")}, ${size_text(bytes)}${if trouble > 0 { ", $end" } else { "" }}") }
+    if mode == "Test" { return note(j, "${many(files, "item")} tested, $end") }
+    let source = if j.paths.len() == 1 { j.paths[0].clone() } else { many(j.paths.len(), "archive") }
+    log_line("Extracted ${many(files, "item")} from $source to $dest, $end")
+    if files > 0 && load_settings().show_extracted { show_folder(j, dest) }
+    note(j, "${many(files, "item")} extracted to $dest, $end")
 }
 /// True for `C:\...` and `\\server\...`.
 pub fn is_absolute(path: str) -> bool { path.starts_with("\\\\") || (path.len() > 2 && path.byte(1) == ':' && path.byte(2) == '\\') }
@@ -95,7 +108,9 @@ pub fn archive_stem(name: str) -> str {
 /// `mark` is the archive's own "from the internet" mark, passed on to every extracted file.
 struct Counts { files: u64 = 0, bytes: u64 = 0, trouble: u64 = 0, mark: str = "" }
 
-priv fn read_archive(j: Job, l: Lib, path: str, mode: str, folder: str) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+/// Lists, tests or extracts one archive. Every problem gets a row and is counted.
+priv fn read_archive(j: Job, l: Lib, path: str, mode: str, folder: str) -> Counts needs { Native, std.Unsafe } {
+    let c = Counts {}
     let a = Fp.f0(at(l, "archive_read_new"))
     defer { let _ = a1(l, "archive_read_free", a) }
     let _ = a1(l, "archive_read_support_filter_all", a)
@@ -107,21 +122,24 @@ priv fn read_archive(j: Job, l: Lib, path: str, mode: str, folder: str) needs { 
     }
     let w = wide(long_path(path))
     defer free(w)
-    if bad(a3(l, "archive_read_open_filename_w", a, w, BLOCK)) { return note(j, "${base_name(path)}: ${why(l, a)}") }
+    if bad(a3(l, "archive_read_open_filename_w", a, w, BLOCK)) {
+        c.trouble += 1
+        row(j, "${base_name(path)}\tError: ${why(l, a)}")
+        return c
+    }
     let slot = zalloc(8)
     defer free(slot)
     let buf = zalloc(BLOCK)
     defer free(buf)
     let packed = match stat_path(path) { .Some(e) => e.size, .None => 0 }
-    let c = Counts {}
     c.mark = read_mark(path)
     loop {
-        if stopped(j.ctl) { return note(j, "Stopped after ${many(c.files, "file")}") }
+        if stopped(j.ctl) { return c }
         let code = a2(l, "archive_read_next_header", a, slot)
         if int(code) == 1 { break }
         if bad(code) {
             c.trouble += 1
-            row(j, "Error: ${why(l, a)}")
+            row(j, "${base_name(path)}\tError: ${why(l, a)}")
             break
         }
         let e = get64(slot, 0)
@@ -141,12 +159,7 @@ priv fn read_archive(j: Job, l: Lib, path: str, mode: str, folder: str) needs { 
         } else { c.files += 1 }
         if c.files % 16 == 0 { note(j, "${many(c.files, "file")}, ${size_text(c.bytes)}") }
     }
-    let end = if c.trouble > 0 { "${many(c.trouble, "problem")}" } else { "no problems" }
-    if mode == "List" { return note(j, "${many(c.files, "item")}, ${size_text(c.bytes)}") }
-    if mode == "Test" { return note(j, "${many(c.files, "item")} tested, $end") }
-    log_line("Extracted ${many(c.files, "item")} from $path to $folder, $end")
-    if c.files > 0 && load_settings().show_extracted { show_folder(j, folder) }
-    note(j, "${many(c.files, "item")} extracted to $folder, $end")
+    c
 }
 
 /// The "from the internet" mark. Most files have none, and drives such as FAT cannot hold one.

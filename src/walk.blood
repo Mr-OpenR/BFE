@@ -9,6 +9,10 @@ pub const BLOCK: u64 = 1_048_576
 /// a reparse point but behave as ordinary files, so they do not count.
 pub struct Entry { path: str, name: str, attrs: u64, size: u64, modified: u64, link: bool }
 pub fn is_dir(e: Entry) -> bool { (e.attrs & ATTR_DIR) != 0 }
+/// Offline and cloud-only files, such as OneDrive's: reading one would make Windows download it.
+pub fn in_cloud(e: Entry) -> bool { !is_dir(e) && (e.attrs & CLOUD_ATTRS) != 0 }
+pub const CLOUD_ATTRS: u64 = 0x0044_1000
+pub const CLOUD: str = "Only in the cloud"
 
 /// `path` in the `\\?\` form, which has no 260-character limit.
 pub fn long_path(path: str) -> str {

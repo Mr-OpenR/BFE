@@ -271,6 +271,8 @@ priv fn start_job(h: u64) needs { Native, std.Unsafe } {
         t.b.busy = true
         t.paths.clone()
     }
+    // Undo knows only the last deletion, and that is no longer the latest change.
+    if b.kind == K_RENAME && inputs[2] == "Rename" { note_deleted(b.owner, []) }
     put64(b.ctl, 0, 0)
     let _ = Os.SendMessageW(b.list, 0x102F, 0, 0)
     set_text(b.start, "Cancel")
