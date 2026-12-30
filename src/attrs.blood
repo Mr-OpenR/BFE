@@ -1,0 +1,176 @@
+/// Tags, links, dates and attributes for the selected files.
+namespace bfe
+
+const IID_STORE: str = "{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}"
+
+/// Tags are Windows' own `System.Keywords`, stored inside the file, so they travel with it and
+/// Windows Search finds them with `tag:`. Only formats that can hold them accept them.
+pub fn job_tags(j: Job) needs { Native, std.Unsafe } {
+    let done: u64 = 0
+    for p in j.paths {
+        if stopped(j.ctl) { break }
+        let item = item_from_path(p)
+        let old = property_text(item, "System.Keywords")
+        release(item)
+        if input(j, 1) == "Show" {
+            row(j, "${base_name(p)}\t${if old.len() > 0 { old.clone() } else { "No tags" }}")
+            continue
+        }
+        let made = if input(j, 1) == "Clear" { "" } else if input(j, 1) == "Add" && old.len() > 0 { "$old; ${input(j, 0)}" } else { input(j, 0) }
+        let hr = write_tags(p, made)
+        if hr_ok(hr) { done += 1 }
+        row(j, "${base_name(p)}\t${if hr_ok(hr) { if made.len() > 0 { made.clone() } else { "Tags removed" } } else { "This kind of file cannot hold tags (${error_text(hr)})" }}")
+    }
+    note(j, if input(j, 1) == "Show" { "${many(j.paths.len(), "file")}" } else { "$done of ${many(j.paths.len(), "file")} changed" })
+}
+priv fn write_tags(path: str, tags: str) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(path)
+    defer free(w)
+    let g = guid(IID_STORE)
+    defer free(g)
+    let slot = zalloc(8)
+    defer free(slot)
+    let hr = Os.SHGetPropertyStoreFromParsingName(w, 0, 2, g, slot)
+    if !hr_ok(hr) { return hr }
+    let store = get64(slot, 0)
+    defer release(store)
+    let name = wide("System.Keywords")
+    defer free(name)
+    let key = zalloc(24)
+    defer free(key)
+    let value = zalloc(24)
+    defer free(value)
+    let text = wide(tags)
+    defer free(text)
+    let known = Os.PSGetPropertyKeyFromName(name, key)
+    if !hr_ok(known) { return known }
+    if tags.len() > 0 {
+        let made = Os.InitPropVariantFromStringAsVector(text, value)
+        if !hr_ok(made) { return made }
+    }
+    defer Os.PropVariantClear(value)
+    let set = com3(store, 6, key, value)
+    if !hr_ok(set) { return set }
+    com1(store, 7)
+}
+
+/// Makes a link in the chosen folder to each selected item.
+pub fn job_link(j: Job) needs { Native, std.Unsafe } {
+    let done: u64 = 0
+    for p in j.paths {
+        let Option.Some(e) = stat_path(p) else { continue }
+        let at = free_path(join(input(j, 0), e.name))
+        let code = if input(j, 1) == "Junction" { make_junction(at, p, is_dir(e)) } else { make_link(at, p, is_dir(e), input(j, 1) == "Hard link") }
+        if code == 0 { done += 1 }
+        row(j, "$at\t${if code == 0 { "Created" } else { "Failed: ${error_text(code)}" }}")
+    }
+    note(j, "$done of ${j.paths.len()} links created")
+}
+priv fn make_link(at: str, target: str, dir: bool, hard: bool) -> u64 needs { Native, std.Unsafe } {
+    let a = wide(if hard { long_path(at) } else { at })
+    defer free(a)
+    let t = wide(if hard { long_path(target) } else { target })
+    defer free(t)
+    // 2 lets Windows' developer mode create symbolic links without administrator rights.
+    let ok = if hard { Os.CreateHardLinkW(a, t, 0) } else { Os.CreateSymbolicLinkW(a, t, if dir { 3 } else { 2 }) }
+    // A symbolic link's result is one byte wide.
+    if (ok & 0xFF) != 0 { 0 } else { last_error() }
+}
+priv fn wide_len(p: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    while get16(p, n) != 0 { n += 2 }
+    n
+}
+/// A junction is an empty folder with a mount-point reparse buffer naming the target.
+priv fn make_junction(at: str, target: str, dir: bool) -> u64 needs { Native, std.Unsafe } {
+    if !dir || target.starts_with("\\\\") { return 267 }
+    let made = make_dir(at)
+    if made != 0 { return made }
+    let nt = wide("\\??\\$target")
+    defer free(nt)
+    let shown = wide(target)
+    defer free(shown)
+    let (n, m) = (wide_len(nt), wide_len(shown))
+    let b = zalloc(n + m + 32)
+    defer free(b)
+    put32(b, 0, 0xA000_0003)
+    put16(b, 4, n + m + 12)
+    put16(b, 10, n)
+    put16(b, 12, n + 2)
+    put16(b, 14, m)
+    for i in 0..(n / 2) { put16(b, 16 + i * 2, get16(nt, i * 2)) }
+    for i in 0..(m / 2) { put16(b, 18 + n + i * 2, get16(shown, i * 2)) }
+    let w = wide(long_path(at))
+    defer free(w)
+    let f = Os.CreateFileW(w, 0x4000_0000, 0, 0, 3, 0x0220_0000, 0)
+    let got = zalloc(4)
+    defer free(got)
+    let code = if f != std.u64.MAX && lo(Os.DeviceIoControl(f, 0x0009_00A4, b, n + m + 20, 0, 0, got, 0)) != 0 { 0 } else { last_error() }
+    if f != std.u64.MAX { Os.CloseHandle(f) }
+    if code != 0 { let _ = Os.RemoveDirectoryW(w) }
+    code
+}
+
+/// `2026-12-30 14:05` in local time as a file time, or 0 when it is not a date.
+pub fn parse_stamp(s: str) -> u64 needs { Native, std.Unsafe } {
+    let parts = s.replace("T", " ").replace("-", " ").replace(":", " ").split(" ")
+    let n: Vec<u64> = []
+    for p in parts { if p.len() > 0 { n.push(std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }) } }
+    if n.len() < 3 || n.len() > 6 { return 0 }
+    while n.len() < 6 { n.push(0) }
+    let local = zalloc(16)
+    defer free(local)
+    let utc = zalloc(16)
+    defer free(utc)
+    let ft = zalloc(8)
+    defer free(ft)
+    for v in n { if v > 9999 { return 0 } }
+    put16(local, 0, n[0])
+    put16(local, 2, n[1])
+    put16(local, 6, n[2])
+    put16(local, 8, n[3])
+    put16(local, 10, n[4])
+    put16(local, 12, n[5])
+    if lo(Os.TzSpecificLocalTimeToSystemTime(0, local, utc)) == 0 || lo(Os.SystemTimeToFileTime(utc, ft)) == 0 { return 0 }
+    get64(ft, 0)
+}
+
+pub fn job_attrs(j: Job) needs { Native, std.Unsafe } {
+    let times: Vec<u64> = []
+    for i in 0..2 {
+        let t = parse_stamp(input(j, i))
+        if t == 0 && input(j, i).len() > 0 { return note(j, "Write dates as 2026-12-30 14:05") }
+        times.push(t)
+    }
+    let done: u64 = 0
+    for p in j.paths {
+        let code = change_one(p, times[0], times[1], input(j, 2), input(j, 3))
+        if code == 0 { done += 1 }
+        row(j, "${base_name(p)}\t${if code == 0 { "Changed" } else { "Failed: ${error_text(code)}" }}")
+    }
+    note(j, "$done of ${j.paths.len()} changed")
+}
+priv fn change_one(path: str, modified: u64, created: u64, read_only: str, hidden: str) -> u64 needs { Native, std.Unsafe } {
+    if !exact(path) { return 123 }
+    let w = wide(long_path(path))
+    defer free(w)
+    let had = lo(Os.GetFileAttributesW(w))
+    if had == 0xFFFF_FFFF { return last_error() }
+    if modified != 0 || created != 0 {
+        // Attribute access only, so a file open elsewhere can still be dated.
+        let f = Os.CreateFileW(w, 0x100, 7, 0, 3, 0x0200_0000, 0)
+        if f == std.u64.MAX { return last_error() }
+        defer Os.CloseHandle(f)
+        let t = zalloc(16)
+        defer free(t)
+        put64(t, 0, created)
+        put64(t, 8, modified)
+        if lo(Os.SetFileTime(f, if created != 0 { t } else { 0 }, 0, if modified != 0 { t + 8 } else { 0 })) == 0 { return last_error() }
+    }
+    let now = flag(flag(had, 1, read_only), 2, hidden)
+    if now != had && lo(Os.SetFileAttributesW(w, if now == 0 { 0x80 } else { now })) == 0 { return last_error() }
+    0
+}
+priv fn flag(attrs: u64, bit: u64, choice: str) -> u64 {
+    if choice == "On" { attrs | bit } else if choice == "Off" { attrs & (0xFFFF_FFFF ^ bit) } else { attrs }
+}

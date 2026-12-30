@@ -1,0 +1,142 @@
+/// COM calls and the shell objects BFE uses. Slot numbers come from the C vtables in the Windows
+/// SDK 10.0.26100.0 headers; each constant names its interface and method.
+namespace bfe
+
+pub const IID_UNKNOWN: str = "{00000000-0000-0000-C000-000000000046}"
+pub const IID_BROWSER: str = "{DFD3B6B5-C10C-4BE9-85F6-A66969F402F6}"
+pub const IID_BROWSER_EVENTS: str = "{361BBDC7-E6EE-4E13-BE58-58E2240C810F}"
+pub const IID_SHELL_VIEW: str = "{000214E3-0000-0000-C000-000000000046}"
+pub const IID_FOLDER_VIEW: str = "{1AF3A467-214F-4298-908E-06B03E0B39F9}"
+pub const IID_ITEM: str = "{7E9FB0D3-919F-4307-AB2E-9B1860310C93}"
+pub const IID_ITEM_ARRAY: str = "{B63EA76D-1F85-456F-A19C-48159EFA858B}"
+pub const IID_CONTEXT_MENU: str = "{000214E4-0000-0000-C000-000000000046}"
+pub const IID_INPUT_OBJECT: str = "{68284FAA-6A48-11D0-8C78-00C04FD918B4}"
+pub const IID_TREE: str = "{028212A3-B627-47E9-8856-C14265554E4F}"
+pub const IID_TREE_EVENTS: str = "{93D77985-B3D8-4484-8318-672CDDA002CE}"
+pub const IID_OLE_WINDOW: str = "{00000114-0000-0000-C000-000000000046}"
+pub const IID_FILE_OP: str = "{947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8}"
+pub const IID_IMAGE: str = "{BCC18B79-BA16-442F-80C4-8A59C30C463B}"
+pub const IID_PREVIEW: str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}"
+
+pub const CLSID_BROWSER: str = "{71F96385-DDD6-48D3-A0C1-AE06E8B055FB}"
+pub const CLSID_TREE: str = "{AE054212-3535-4430-83ED-D501AA6680E6}"
+pub const CLSID_FILE_OP: str = "{3AD05575-8857-4850-9277-11B85BDB8E09}"
+
+/// A GUID in native memory; release it with `free`.
+pub fn guid(s: str) -> u64 needs { Native, std.Unsafe } {
+    let p = zalloc(16)
+    let w = wide(s)
+    defer free(w)
+    assert hr_ok(Os.IIDFromString(w, p))
+    p
+}
+
+/// The method in `slot` of `obj`'s vtable.
+pub fn vt(obj: u64, slot: u64) -> u64 needs { std.Unsafe } { get64(get64(obj, 0), slot * 8) }
+
+pub fn com1(o: u64, slot: u64) -> u64 needs { Native, std.Unsafe } { Fp.f1(vt(o, slot), o) }
+pub fn com2(o: u64, slot: u64, a: u64) -> u64 needs { Native, std.Unsafe } { Fp.f2(vt(o, slot), o, a) }
+pub fn com3(o: u64, slot: u64, a: u64, b: u64) -> u64 needs { Native, std.Unsafe } { Fp.f3(vt(o, slot), o, a, b) }
+pub fn com4(o: u64, slot: u64, a: u64, b: u64, c: u64) -> u64 needs { Native, std.Unsafe } { Fp.f4(vt(o, slot), o, a, b, c) }
+pub fn com5(o: u64, slot: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Native, std.Unsafe } { Fp.f5(vt(o, slot), o, a, b, c, d) }
+pub fn com6(o: u64, slot: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 needs { Native, std.Unsafe } { Fp.f6(vt(o, slot), o, a, b, c, d, e) }
+
+pub fn release(o: u64) needs { Native, std.Unsafe } { if o != 0 { let _ = com1(o, 2) } }
+
+/// Calls a method shaped `(REFIID, void **)` and returns the object, or 0.
+pub fn com_get(o: u64, slot: u64, iid: str) -> u64 needs { Native, std.Unsafe } {
+    let g = guid(iid)
+    defer free(g)
+    let out = zalloc(8)
+    defer free(out)
+    if o != 0 && hr_ok(com3(o, slot, g, out)) { get64(out, 0) } else { 0 }
+}
+pub fn qi(o: u64, iid: str) -> u64 needs { Native, std.Unsafe } { com_get(o, 0, iid) }
+
+/// Calls a method whose only argument is a pointer-sized out parameter, or returns 0.
+pub fn com_out(o: u64, slot: u64) -> u64 needs { Native, std.Unsafe } {
+    let out = zalloc(8)
+    defer free(out)
+    if o != 0 && hr_ok(com2(o, slot, out)) { get64(out, 0) } else { 0 }
+}
+
+/// Creates a COM object in `ctx` (1 in-process, 4 separate process), or returns 0.
+pub fn create_in(clsid: str, iid: str, ctx: u64) -> u64 needs { Native, std.Unsafe } {
+    let c = guid(clsid)
+    defer free(c)
+    let g = guid(iid)
+    defer free(g)
+    let out = zalloc(8)
+    defer free(out)
+    if hr_ok(Os.CoCreateInstance(c, 0, ctx, g, out)) { get64(out, 0) } else { 0 }
+}
+pub fn create(clsid: str, iid: str) -> u64 needs { Native, std.Unsafe } { create_in(clsid, iid, 1) }
+
+/// The absolute ID list for a path, `shell:` name or `::{CLSID}`, or 0. Free it with `CoTaskMemFree`.
+pub fn parse_pidl(name: str) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(name)
+    defer free(w)
+    let out = zalloc(8)
+    defer free(out)
+    if hr_ok(Os.SHParseDisplayName(w, 0, out, 0, 0)) { get64(out, 0) } else { 0 }
+}
+
+pub fn item_from_pidl(pidl: u64) -> u64 needs { Native, std.Unsafe } {
+    let g = guid(IID_ITEM)
+    defer free(g)
+    let out = zalloc(8)
+    defer free(out)
+    if pidl != 0 && hr_ok(Os.SHCreateItemFromIDList(pidl, g, out)) { get64(out, 0) } else { 0 }
+}
+
+pub const NAME_NORMAL: u64 = 0
+pub const NAME_PARSING: u64 = 0x8002_8000
+pub const NAME_FILESYSTEM: u64 = 0x8005_8000
+
+/// `IShellItem.GetDisplayName`, or an empty string when the item has no name of that kind.
+pub fn item_name(item: u64, kind: u64) -> str needs { Native, std.Unsafe } {
+    let out = zalloc(8)
+    defer free(out)
+    if item == 0 || !hr_ok(com3(item, 5, kind, out)) { return "" }
+    take_co_text(get64(out, 0))
+}
+pub fn pidl_name(pidl: u64, kind: u64) -> str needs { Native, std.Unsafe } {
+    let item = item_from_pidl(pidl)
+    defer release(item)
+    item_name(item, kind)
+}
+
+/// Builds a COM object from function addresses: `[vtable, owner window, tag, slots...]`.
+/// It lives until its owner frees it, so `AddRef` and `Release` are constant stubs.
+pub fn make_sink(owner: u64, tag: u64, methods: Vec<u64>) -> u64 needs { Native, std.Unsafe } {
+    let p = zalloc(24 + (methods.len() + 3) * 8)
+    put64(p, 0, p + 24)
+    put64(p, 8, owner)
+    put64(p, 16, tag)
+    put64(p, 24, Os.qi_ptr().raw())
+    put64(p, 32, Os.one_ptr().raw())
+    put64(p, 40, Os.one_ptr().raw())
+    for i in 0..methods.len() { put64(p, 48 + i * 8, methods[i]) }
+    p
+}
+
+/// Every sink serves `IUnknown` and both event interfaces from one table: the shell asks each
+/// object only for the interface it was advised with.
+@c_fn("bfe_qi")
+pub fn sink_qi(this: u64, iid: u64, out: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        for s in [IID_UNKNOWN, IID_BROWSER_EVENTS, IID_TREE_EVENTS] {
+            let g = guid(s)
+            defer free(g)
+            if get64(g, 0) == get64(iid, 0) && get64(g, 8) == get64(iid, 8) {
+                put64(out, 0, this)
+                return 0
+            }
+        }
+        put64(out, 0, 0)
+        0x8000_4002
+    } }
+}
+@c_fn("bfe_one") pub fn sink_one() -> u64 { 1 }
+@c_fn("bfe_ok") pub fn sink_ok() -> u64 { 0 }
+@c_fn("bfe_notimpl") pub fn sink_notimpl() -> u64 { 0x8000_4001 }

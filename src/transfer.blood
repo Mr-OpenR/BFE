@@ -1,0 +1,324 @@
+/// Copying and moving with pause, resume, cancel, speed and a remaining-time estimate.
+///
+/// Every file is written under a temporary name and renamed when complete, so an interrupted
+/// transfer never leaves a half-written file under the real name or damages the file it replaces.
+/// A moved file is deleted only after its copy is complete.
+namespace bfe
+
+/// Shared with the `CopyFileEx` callback: 0 stop, 4 pause, 8 bytes finished before this file,
+/// 16 total bytes, 24 start tick, 32 last note tick, 40 window, 48 files done, 56 files in all,
+/// 64 ticks spent paused.
+const STATE: u64 = 72
+
+pub fn duration_text(seconds: u64) -> str {
+    if seconds < 60 { return "$seconds s" }
+    if seconds < 3600 { return "${seconds / 60} min ${seconds % 60} s" }
+    "${seconds / 3600} h ${seconds % 3600 / 60} min"
+}
+
+priv fn progress_note(s: u64, bytes: u64) needs { Native, std.Unsafe } {
+    let now = Os.GetTickCount64()
+    if now - get64(s, 32) < 250 { return }
+    put64(s, 32, now)
+    let ms = std.num.max(now - get64(s, 24) - get64(s, 64), 1)
+    let speed = bytes * 1000 / ms
+    let total = get64(s, 16)
+    let left = if speed > 0 { ", about ${duration_text(sub(total, bytes) / speed)} left" } else { "" }
+    let text = "${std.num.min(bytes, total) * 100 / std.num.max(total, 1)}%, ${get64(s, 48)} of ${get64(s, 56)} files, ${size_text(bytes)} of ${size_text(total)}, ${size_text(speed)}/s$left"
+    let b = std.hot.box_new_shared<str>(move text)
+    if lo(Os.PostMessageW(get64(s, 40), WM_NOTE, 0, b)) == 0 { std.hot.box_drop<str>(b) }
+}
+
+/// `LPPROGRESS_ROUTINE`: total size, bytes copied, stream size, stream bytes, stream, reason,
+/// source, destination, data. Returns 0 to go on or 1 to cancel, which deletes the partial copy.
+@c_fn("bfe_copy_progress")
+pub fn copy_progress(_total: u64, done: u64, _ss: u64, _sd: u64, _n: u64, _why: u64, _from: u64, _to: u64, s: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let ctl = get64(s, 0)
+        if get32(ctl, 4) != 0 {
+            let began = Os.GetTickCount64()
+            let _ = stopped(ctl)
+            put64(s, 64, get64(s, 64) + Os.GetTickCount64() - began)
+        }
+        if stopped(ctl) { return 1 }
+        progress_note(s, get64(s, 8) + done)
+        0
+    } }
+}
+
+struct Item { from: str, to: str, dir: bool, size: u64, link: bool }
+
+/// Lists everything to copy, folders before their contents.
+priv fn plan_copy(j: Job, dest: str, mut failed: Vec<str>) -> Vec<Item> needs { Native, std.Unsafe } {
+    let plan: Vec<Item> = []
+    for p in j.paths {
+        let Option.Some(top) = stat_path(p) else {
+            failed.push("${base_name(p)}\tNo longer exists")
+            continue
+        }
+        let to = join(dest, top.name)
+        plan.push(Item { from: p.clone(), to: to.clone(), dir: is_dir(top), size: top.size, link: top.link })
+        if !is_dir(top) || top.link { continue }
+        let w = Walker { todo: [p.clone()] }
+        while next_folder(mut w) is .Some(list) {
+            if stopped(j.ctl) { return plan }
+            for e in list { plan.push(Item { from: e.path.clone(), to: "$to${e.path[p.len()..e.path.len()]}", dir: is_dir(e), size: e.size, link: e.link }) }
+            note(j, "Found ${many(plan.len(), "item")}")
+        }
+        for f in w.failed { failed.push("${base_name(p)}\tNot copied: $f") }
+    }
+    plan
+}
+
+/// `path`, or `path (2)` and up, whichever is free.
+pub fn free_path(path: str) -> str needs { Native, std.Unsafe } {
+    if stat_path(path) is .None { return path.clone() }
+    let (stem, ext) = split_ext(base_name(path))
+    for i in 2..100_000 {
+        let p = join(parent_dir(path), "$stem ($i)$ext")
+        if stat_path(p) is .None { return p }
+    }
+    path.clone()
+}
+
+/// `MoveFileEx` with flags: 1 replaces a file, 8 waits until the change is on disk.
+pub fn move_path(from: str, to: str, flags: u64) -> u64 needs { Native, std.Unsafe } {
+    let a = wide(long_path(from))
+    defer free(a)
+    let b = wide(long_path(to))
+    defer free(b)
+    if lo(Os.MoveFileExW(a, b, flags)) != 0 { 0 } else { last_error() }
+}
+pub fn delete_file(path: str) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    if lo(Os.DeleteFileW(w)) != 0 { 0 } else { last_error() }
+}
+/// Creates one folder; an existing folder is fine.
+pub fn make_dir(path: str) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    if lo(Os.CreateDirectoryW(w, 0)) != 0 { return 0 }
+    let code = last_error()
+    if stat_path(path) is .Some(e) { if is_dir(e) { return 0 } }
+    code
+}
+priv fn remove_dir(path: str) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    if lo(Os.RemoveDirectoryW(w)) != 0 { 0 } else { last_error() }
+}
+
+/// Copies one file to a temporary name and renames it into place: 0 or a Win32 error.
+priv fn copy_one(from: str, to: str, replace: bool, moving: bool, state: u64) -> u64 needs { Native, std.Unsafe } {
+    let part = free_path("$to.bfe-part")
+    let a = wide(long_path(from))
+    defer free(a)
+    let b = wide(long_path(part))
+    defer free(b)
+    // Fail if the temporary name exists; copy symbolic links as links.
+    if lo(Os.CopyFileExW(a, b, Os.copy_progress_ptr().raw(), state, 0, 0x801)) == 0 { return last_error() }
+    // The original of a move is deleted next, so the copy must be on the disk and not in a cache.
+    let unsafe_copy = if moving { flush_copy(b) } else { 0 }
+    if unsafe_copy != 0 {
+        let _ = delete_file(part)
+        return unsafe_copy
+    }
+    let code = move_path(part, to, if replace { 9 } else { 8 })
+    if code != 0 { let _ = delete_file(part) }
+    code
+}
+
+/// Forces a finished copy out of the cache: 0 or a Win32 error.
+priv fn flush_copy(path: u64) -> u64 needs { Native } {
+    // A read-only copy cannot be opened for the write access that flushing needs.
+    let had = lo(Os.GetFileAttributesW(path))
+    let locked = had != 0xFFFF_FFFF && (had & 1) != 0
+    if locked && lo(Os.SetFileAttributesW(path, 0x80)) == 0 { return last_error() }
+    let f = Os.CreateFileW(path, 0x4000_0000, 7, 0, 3, 0x0220_0000, 0)
+    let code: u64 = 0
+    if f == std.u64.MAX { code = last_error() } else {
+        if lo(Os.FlushFileBuffers(f)) == 0 { code = last_error() }
+        Os.CloseHandle(f)
+    }
+    if locked && lo(Os.SetFileAttributesW(path, had)) == 0 && code == 0 { code = last_error() }
+    // 1: a file system without this call, such as some network drives.
+    if code == 1 { 0 } else { code }
+}
+
+/// The volume and file number behind a path, which stay the same through mapped drives, `subst`,
+/// junctions and hard links. `None` when the file cannot be opened.
+priv fn file_id(path: str) -> Option<(u64, u64)> needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    let f = Os.CreateFileW(w, 0, 7, 0, 3, 0x0200_0000, 0)
+    if f == std.u64.MAX { return .None }
+    let i = zalloc(56)
+    defer free(i)
+    let ok = lo(Os.GetFileInformationByHandle(f, i)) != 0
+    Os.CloseHandle(f)
+    if ok { .Some((get32(i, 28), (get32(i, 44) << 32) | get32(i, 48))) } else { .None }
+}
+priv fn same_file(a: str, b: str) -> bool needs { Native, std.Unsafe } {
+    if std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) { return true }
+    let (Option.Some(x), Option.Some(y)) = (file_id(a), file_id(b)) else { return false }
+    x.0 == y.0 && x.1 == y.1
+}
+
+/// Deletes the original after its copy is complete.
+priv fn delete_source(path: str) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    let had = lo(Os.GetFileAttributesW(w))
+    if had != 0xFFFF_FFFF && (had & 1) != 0 { let _ = Os.SetFileAttributesW(w, 0x80) }
+    let code: u64 = 0
+    for attempt in 0..4 {
+        if attempt > 0 { Os.Sleep(attempt * 500) }
+        code = delete_file(path)
+        if !passing(code) { break }
+    }
+    if code != 0 && (had & 1) != 0 { let _ = Os.SetFileAttributesW(w, had) }
+    code
+}
+/// Added to an error code when the copy is complete but its original is still there.
+priv const COPIED: u64 = 0x1_0000_0000
+
+/// Errors worth another try: a lock held for a moment, or a network or USB device returning.
+priv fn passing(code: u64) -> bool { code == 32 || code == 33 || code == 64 || code == 59 || code == 121 || code == 1231 }
+
+struct Tally { files: u64 = 0, skipped: u64 = 0, failed: u64 = 0 }
+
+pub fn job_transfer(j: Job, moving: bool) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let dest = input(j, 0)
+    let rule = input(j, 1)
+    let Option.Some(d) = stat_path(dest) else { return note(j, "Choose an existing destination folder") }
+    if !is_dir(d) { return note(j, "The destination is not a folder") }
+    let low = std.text.ascii_lower_str(bare(dest))
+    for p in j.paths {
+        if !exact(p) { return note(j, "${base_name(p)} has a name only Windows can handle. Use Copy and Paste for it.") }
+        if "${low}\\".starts_with("${std.text.ascii_lower_str(p)}\\") { return note(j, "A folder cannot be put inside itself") }
+        if moving && std.text.ascii_lower_str(parent_dir(p)) == low { return note(j, "The files are already in that folder") }
+    }
+    let turn: u64 = 0
+    if input(j, 2) == "Yes" {
+        turn = wait_turn(j)
+        if turn == 0 { return note(j, "Stopped before starting") }
+    }
+    defer if turn != 0 {
+        Os.ReleaseMutex(turn)
+        Os.CloseHandle(turn)
+    }
+    let state = zalloc(STATE)
+    defer free(state)
+    let failed: Vec<str> = []
+    let plan = plan_copy(j, dest, mut failed)
+    let (total, count): (u64, u64) = (0, 0)
+    for i in plan { if !i.dir {
+        total += i.size
+        count += 1
+    } }
+    put64(state, 0, j.ctl)
+    put64(state, 16, total)
+    put64(state, 24, Os.GetTickCount64())
+    put64(state, 40, j.hwnd)
+    put64(state, 56, count)
+    let t = Tally { failed: failed.len() }
+    for f in failed { row(j, f) }
+    if !room_for(dest, total) && !(moving && same_volume(j.paths[0], dest)) { return note(j, "There is not enough free space: ${size_text(total)} are needed") }
+    run_plan(j, move plan, moving, rule, state, mut t)
+    let verb = if moving { "moved" } else { "copied" }
+    let rest = "${if t.skipped > 0 { ", ${t.skipped} skipped" } else { "" }}${if t.failed > 0 { ", ${t.failed} failed" } else { "" }}"
+    let summary = "${t.files} of ${many(count, "file")} $verb$rest"
+    let halted = stopped(j.ctl)
+    log_line("$summary to $dest${if halted { " (stopped)" } else { "" }}")
+    note(j, if halted { "Stopped. $summary. Start again with \"Skip\" to finish the rest." } else { summary })
+}
+
+priv fn same_volume(a: str, b: str) -> bool {
+    a.len() > 2 && b.len() > 2 && a.byte(1) == ':' && std.text.ascii_lower_str(a[0..2].clone()) == std.text.ascii_lower_str(b[0..2].clone())
+}
+priv fn room_for(dest: str, bytes: u64) -> bool needs { Native, std.Unsafe } {
+    let w = wide(dest)
+    defer free(w)
+    let n = zalloc(24)
+    defer free(n)
+    lo(Os.GetDiskFreeSpaceExW(w, n, n + 8, n + 16)) == 0 || get64(n, 0) >= bytes
+}
+/// Waits for earlier queued transfers. Returns the mutex this one holds, or 0 if cancelled.
+priv fn wait_turn(j: Job) -> u64 needs { Native, std.Unsafe } {
+    let name = wide("Local\\BfeTransferQueue")
+    defer free(name)
+    let m = Os.CreateMutexW(0, 0, name)
+    note(j, "Waiting for other transfers")
+    loop {
+        let r = lo(Os.WaitForSingleObject(m, 200))
+        if r == 0 || r == 0x80 { return m }
+        if stopped(j.ctl) || r == 0xFFFF_FFFF {
+            Os.CloseHandle(m)
+            return 0
+        }
+    }
+}
+
+/// Where to put a file whose name is taken, or `None` to leave it out.
+priv fn resolve(to: str, rule: str) -> Option<(str, bool)> needs { Native, std.Unsafe } {
+    if stat_path(to) is .None { return .Some((to.clone(), false)) }
+    if rule == "Replace" { return .Some((to.clone(), true)) }
+    if rule == "Rename" { return .Some((free_path(to), false)) }
+    .None
+}
+
+priv fn run_plan(j: Job, move plan: Vec<Item>, moving: bool, rule: str, state: u64, mut t: Tally) needs { Native, std.Unsafe } {
+    let done: u64 = 0
+    let emptied: Vec<str> = []
+    for i in plan {
+        if stopped(j.ctl) { return }
+        if i.dir {
+            let code = if i.link { 0 } else { make_dir(i.to) }
+            if i.link || code != 0 {
+                t.failed += 1
+                row(j, "${base_name(i.from)}\t${if i.link { "Folder link left out" } else { error_text(code) }}\t\t${i.to}")
+            } else if moving { emptied.push(i.from.clone()) }
+            continue
+        }
+        put64(state, 8, done)
+        done += i.size
+        let Option.Some((to, replace)) = resolve(i.to, rule) else {
+            t.skipped += 1
+            row(j, "${base_name(i.from)}\tSkipped: a file exists\t${size_text(i.size)}\t${i.to}")
+            continue
+        }
+        // A file replacing itself would be lost, so it always counts as already done.
+        if replace && same_file(to, i.from) {
+            t.skipped += 1
+            row(j, "${base_name(i.from)}\tSkipped: same file\t${size_text(i.size)}\t$to")
+            continue
+        }
+        let code = move_or_copy(j, i, to, replace, moving, state)
+        if code == 1235 || (code != 0 && stopped(j.ctl)) { return }
+        if code == 0 { t.files += 1 } else { t.failed += 1 }
+        put64(state, 48, t.files)
+        row(j, "${base_name(i.from)}\t${if code > COPIED { "Copied, but the original stays: ${error_text(code - COPIED)}" } else if code != 0 { "Failed: ${error_text(code)}" } else if replace { "Replaced" } else { "Done" }}\t${size_text(i.size)}\t$to")
+    }
+    // Innermost first. A folder still holding skipped files stays.
+    emptied.reverse()
+    for d in emptied { let _ = remove_dir(d) }
+}
+
+priv fn move_or_copy(j: Job, i: Item, to: str, replace: bool, moving: bool, state: u64) -> u64 needs { Native, std.Unsafe } {
+    let code: u64 = 17
+    for attempt in 0..4 {
+        if attempt > 0 { Os.Sleep(attempt * 500) }
+        // Within one volume a move is a rename. 17 means the volumes differ.
+        if moving { code = move_path(i.from, to, if replace { 1 } else { 0 }) }
+        if !moving || code == 17 {
+            code = copy_one(i.from, to, replace, moving, state)
+            if code == 0 && moving {
+                let left = delete_source(i.from)
+                return if left == 0 { 0 } else { COPIED + left }
+            }
+        }
+        if !passing(code) || stopped(j.ctl) { return code }
+    }
+    code
+}

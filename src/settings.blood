@@ -1,0 +1,93 @@
+/// User settings: one JSON file, replaced atomically so a crash never leaves half a file.
+namespace bfe
+
+@derive(std.Json)
+pub struct Bookmark { name: str, target: str }
+
+/// A shortcut the user set; `key` 0 removes the built-in one.
+@derive(std.Json)
+pub struct KeyBind { id: u64, key: u64 }
+
+@derive(std.Json)
+pub struct Settings {
+    /// "system", "light" or "dark".
+    theme: str = "system"
+    compact: bool = false
+    show_tree: bool = true
+    show_preview: bool = false
+    show_status: bool = true
+    tree_width: u64 = 240
+    preview_width: u64 = 320
+    startup: str = "shell:MyComputerFolder"
+    restore_session: bool = true
+    preview_limit_mb: u64 = 64
+    keep_log: bool = true
+    tab_here: bool = false
+    search_everywhere: bool = false
+    keep_searches: bool = true
+    /// What Copy to and Move to first offer when a file exists: "Rename", "Skip" or "Replace".
+    conflict: str = "Rename"
+    queue: bool = false
+    flash: bool = true
+    archive: str = "zip"
+    show_extracted: bool = true
+    low_space: bool = true
+    background: bool = true
+    keys: Vec<KeyBind> = []
+    toolbar: Vec<u64> = default_toolbar()
+    /// `WINDOWPLACEMENT` as eleven 32-bit values.
+    placement: Vec<u64> = []
+    tabs: Vec<str> = []
+    active_tab: u64 = 0
+    bookmarks: Vec<Bookmark> = []
+    recent_searches: Vec<str> = []
+}
+
+/// The folder holding `BFE.exe`.
+pub fn exe_dir() -> str needs { Native, std.Unsafe } {
+    let p = zalloc(65_536)
+    defer free(p)
+    Os.GetModuleFileNameW(0, p, 32_767)
+    parent_dir(text_at(p))
+}
+
+pub fn parent_dir(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' { cut = i } }
+    path[0..cut].clone()
+}
+
+/// A file called `portable` beside the program keeps settings there instead of in the profile.
+pub fn data_dir() -> str needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let here = exe_dir()
+    if stat_path("$here\\portable") is .Some(e) { if !is_dir(e) { return "$here\\data" } }
+    user_dir()
+}
+/// The settings folder of the installed edition.
+pub fn user_dir() -> str needs { Native, std.Unsafe, std.sys.Env } { "${std.sys.Env.var("APPDATA") ?? exe_dir()}\\BFE" }
+
+pub fn decode_settings(text: str) -> Option<Settings> {
+    try { Option<Settings>.Some(std.json.decode<Settings>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Reads the settings. A file that does not parse is kept as `settings.bad.json`, not overwritten.
+pub fn load_settings() -> Settings needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } { read_settings() ?? Settings {} }
+
+/// `None` when the file exists but cannot be read, so the caller must not replace it.
+pub fn read_settings() -> Option<Settings> needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let path = "${data_dir()}\\settings.json"
+    if !(std.sys.Fs.exists(path) ?? true) { return .Some(Settings {}) }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    if decode_settings(text) is .Some(s) { return .Some(s.clone()) }
+    std.sys.write_text("${data_dir()}\\settings.bad.json", text) catch { std.sys.IoError { .. } => return .None }
+    .Some(Settings {})
+}
+
+pub fn save_settings(s: Settings) -> bool needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let dir = data_dir()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir\\settings.json", std.bytes.of_str(std.json.encode(s)))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

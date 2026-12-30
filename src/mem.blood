@@ -1,0 +1,145 @@
+/// Native memory, UTF-16 text and small Win32 value helpers.
+namespace bfe
+
+pub fn lo(v: u64) -> u64 { v & 0xFFFF_FFFF }
+/// A folder path without the separator that drive roots such as `E:\` end in.
+pub fn bare(dir: str) -> str { if dir.ends_with("\\") { dir[0..(dir.len() - 1)].clone() } else { dir.clone() } }
+/// "1 file", "2 files".
+pub fn many(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+pub fn hr_ok(v: u64) -> bool { (v & 0x8000_0000) == 0 }
+/// A signed 32-bit result, such as a client coordinate.
+pub fn int(v: u64) -> i64 { v.to_u32().to_i32().to_i64() }
+pub fn neg(v: u64) -> u64 { 0u64.wrapping_sub(v) }
+
+pub fn zalloc(n: u64) -> u64 needs { Native } {
+    let p = Os.LocalAlloc(0x40, n)
+    assert p != 0
+    p
+}
+pub fn free(p: u64) needs { Native } { if p != 0 { Os.LocalFree(p) } }
+
+pub fn put64(p: u64, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p + off).write(v) }
+pub fn put32(p: u64, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p + off).write(v.to_u32()) }
+pub fn put16(p: u64, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p + off).write(v.to_u16()) }
+pub fn get64(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p + off).read() }
+pub fn get32(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p + off).read().to_u64() }
+pub fn get16(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p + off).read().to_u64() }
+
+/// `s` as NUL-terminated UTF-16 in native memory; release it with `free`.
+pub fn wide(s: str) -> u64 needs { Native, std.Unsafe } {
+    let p = zalloc(s.len() * 2 + 2)
+    let n: u64 = 0
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 0x1_0000 {
+            put16(p, n, 0xD800 + ((c - 0x1_0000) >> 10).to_u64())
+            put16(p, n + 2, 0xDC00 + ((c - 0x1_0000) & 0x3FF).to_u64())
+            n += 4
+        } else {
+            put16(p, n, c.to_u64())
+            n += 2
+        }
+    }
+    p
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, c: u64) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x1_0000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+/// NUL-terminated UTF-16 at `p` as text. Unpaired surrogates, which NTFS allows, become U+FFFD:
+/// use this for display and parsing, never to rebuild the name of a file about to be changed.
+pub fn text_at(p: u64) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.new()
+    if p == 0 { return "" }
+    let i: u64 = 0
+    loop {
+        let c = get16(p, i)
+        if c == 0 { break }
+        i += 2
+        if c < 0xD800 || c > 0xDFFF {
+            push_utf8(mut out, c)
+            continue
+        }
+        let d = get16(p, i)
+        if c < 0xDC00 && d >= 0xDC00 && d <= 0xDFFF {
+            i += 2
+            push_utf8(mut out, 0x1_0000 + ((c - 0xD800) << 10) + (d - 0xDC00))
+        } else {
+            push_utf8(mut out, 0xFFFD)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Text from a buffer the shell allocated, which this frees.
+pub fn take_co_text(p: u64) -> str needs { Native, std.Unsafe } {
+    let s = text_at(p)
+    if p != 0 { Os.CoTaskMemFree(p) }
+    s
+}
+
+pub fn class_name(h: u64) -> str needs { Native, std.Unsafe } {
+    let p = zalloc(128)
+    defer free(p)
+    let _ = Os.GetClassNameW(h, p, 63)
+    text_at(p)
+}
+
+pub fn window_text(h: u64) -> str needs { Native, std.Unsafe } {
+    let n = lo(Os.GetWindowTextLengthW(h)) + 1
+    let p = zalloc(n * 2)
+    defer free(p)
+    Os.GetWindowTextW(h, p, n)
+    text_at(p)
+}
+
+pub fn set_text(h: u64, s: str) needs { Native, std.Unsafe } {
+    let p = wide(s)
+    defer free(p)
+    Os.SetWindowTextW(h, p)
+}
+
+/// The system's own wording for a Win32 error or `HRESULT`.
+pub fn error_text(code: u64) -> str needs { Native, std.Unsafe } {
+    let buf = zalloc(1024)
+    defer free(buf)
+    let n = lo(Os.FormatMessageW(0x1200, 0, lo(code), 0, buf, 511, 0))
+    if n == 0 { return "Windows error ${lo(code)}" }
+    text_at(buf).trim()
+}
+
+@derive(Copy, Eq)
+pub struct Rect { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+pub fn client(h: u64) -> Rect needs { Native, std.Unsafe } {
+    let r = zalloc(16)
+    defer free(r)
+    Os.GetClientRect(h, r)
+    Rect { x: 0, y: 0, w: get32(r, 8), h: get32(r, 12) }
+}
+
+pub fn put_rect(p: u64, r: Rect) needs { std.Unsafe } {
+    put32(p, 0, r.x)
+    put32(p, 4, r.y)
+    put32(p, 8, r.x + r.w)
+    put32(p, 12, r.y + r.h)
+}
+
+pub fn place(h: u64, r: Rect) needs { Native } { Os.SetWindowPos(h, 0, r.x, r.y, r.w, r.h, 0x14) }
+/// `a - b`, stopping at zero, for layout arithmetic in windows smaller than their contents.
+pub fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }

@@ -1,0 +1,333 @@
+/// The preview pane, status bar details and selection tracking.
+///
+/// Installed preview handlers run in Windows' separate `prevhost.exe`, so a faulty document
+/// cannot take BFE down. Thumbnails load on a worker thread. Nothing is opened or run.
+namespace bfe
+
+pub const WM_THUMBNAIL: u64 = 0x8003
+const TEXT_TYPES: [str; 25] = [".svg", ".txt", ".md", ".json", ".xml", ".csv", ".log", ".ini", ".yml", ".yaml", ".toml", ".blood", ".rs", ".c", ".h", ".cpp", ".cs", ".py", ".js", ".ts", ".css", ".sql", ".ps1", ".bat", ".sh"]
+const INITS: [str; 3] = ["{B824B49D-22AC-4161-AC8A-9916E8FA3F7F}", "{7F73BE3F-FB79-493C-A6C7-7EE14E245841}", "{B7D14566-0509-4CCE-A71F-0A554233BD9B}"]
+const DETAILS: [(str, str); 9] = [
+    ("Type", "System.ItemTypeText"), ("Size", "System.Size"), ("Modified", "System.DateModified"),
+    ("Created", "System.DateCreated"), ("Dimensions", "System.Image.Dimensions"), ("Length", "System.Media.Duration"),
+    ("Title", "System.Title"), ("Authors", "System.Author"), ("Attributes", "System.FileAttributes"),
+]
+
+/// A property formatted the way Explorer shows it, or an empty string.
+pub fn property_text(item: u64, name: str) -> str needs { Native, std.Unsafe } {
+    let w = wide(name)
+    let key = zalloc(24)
+    let pv = zalloc(24)
+    let out = zalloc(8)
+    let text = ""
+    if hr_ok(Os.PSGetPropertyKeyFromName(w, key)) && hr_ok(com3(item, 13, key, pv)) && get16(pv, 0) != 0 {
+        if hr_ok(Os.PSFormatForDisplayAlloc(key, pv, 0, out)) { text = take_co_text(get64(out, 0)) }
+    }
+    Os.PropVariantClear(pv)
+    free(w)
+    free(key)
+    free(pv)
+    free(out)
+    text
+}
+
+pub fn size_text(bytes: u64) -> str needs { Native, std.Unsafe } {
+    let b = zalloc(64)
+    defer free(b)
+    Os.StrFormatByteSizeW(bytes, b, 32)
+    text_at(b)
+}
+
+/// Total size of the selected files. Folders do not count, as in Explorer's status bar.
+priv fn selected_size(arr: u64) -> u64 needs { Native, std.Unsafe } {
+    let w = wide("System.Size")
+    let key = zalloc(24)
+    let out = zalloc(8)
+    let sum: u64 = 0
+    // shortcut: sizes stop at 2,000 selected items to stay instant; a worker thread would lift it.
+    if hr_ok(Os.PSGetPropertyKeyFromName(w, key)) {
+        for i in 0..std.num.min(array_len(arr), 2000) {
+            let item = array_item(arr, i)
+            put64(out, 0, 0)
+            if item != 0 && hr_ok(com3(item, 19, key, out)) { sum += get64(out, 0) }
+            release(item)
+        }
+    }
+    free(w)
+    free(key)
+    free(out)
+    sum
+}
+
+/// Runs every 200 ms while the window is active and every second behind other windows. The view has no selection event a host can
+/// subscribe to without replacing its browser site, and this check is two cheap calls.
+pub fn poll_selection(h: u64) needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_FOLDER_VIEW)
+    if v == 0 { return }
+    let n = zalloc(8)
+    com3(v, 7, 1, n)
+    com3(v, 7, 2, n + 4)
+    let (picked, total) = (get32(n, 0), get32(n, 4))
+    put32(n, 0, 0xFFFF_FFFF)
+    com3(v, 31, 0xFFFF_FFFF, n)
+    let mark = (((picked * 0x1_0001) & 0xFFFF_FFFF) << 32) ^ (total << 20) ^ get32(n, 0) ^ 1
+    release(v)
+    free(n)
+    if mark == ui(h).sel_mark { return }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.sel_mark = mark }
+    let text = "${many(total, "item")}"
+    let arr = if picked > 0 { selection(h) } else { 0 }
+    if picked > 0 {
+        text.push("   |   $picked selected")
+        let size = selected_size(arr)
+        if size > 0 { text.push("   ${size_text(size)}") }
+    }
+    let free_space = zalloc(16)
+    let dir = pidl_name(current_pidl(h), NAME_FILESYSTEM)
+    let d = wide(dir)
+    if dir.len() > 0 && lo(Os.GetDiskFreeSpaceExW(d, free_space, free_space + 8, 0)) != 0 {
+        let left = get64(free_space, 0)
+        text.push("   |   ${size_text(left)} free")
+        if settings(h).low_space && left < get64(free_space, 8) / 20 { text.push(" (almost full)") }
+    }
+    free(d)
+    free(free_space)
+    say(h, text)
+    if settings(h).show_preview { load_preview(h, if picked == 1 { arr } else { 0 }) }
+    release(arr)
+}
+
+pub fn toggle_preview(h: u64) needs { Native, std.Unsafe } {
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.set.show_preview = !a.set.show_preview
+        a.ui.sel_mark = 0
+    }
+    if !settings(h).show_preview { drop_preview(h) }
+    layout(h)
+    let _ = Os.PostMessageW(h, WM_KEEP, 0, 0)
+}
+
+pub fn drop_preview(h: u64) needs { Native, std.Unsafe } {
+    let (handler, bmp): (u64, u64) = std.hot.with_box_mut<App, (u64, u64)>(app_box(h)) { mut a =>
+        let old = (a.pv_handler, a.pv_bitmap)
+        a.pv_handler = 0
+        a.pv_bitmap = 0
+        a.pv_lines = []
+        a.pv_gen += 1
+        old
+    }
+    if handler != 0 {
+        com1(handler, 6)
+        release(handler)
+    }
+    if bmp != 0 { Os.DeleteObject(bmp) }
+    Os.ShowWindow(ui(h).preview, 0)
+    Os.InvalidateRect(h, 0, 0)
+}
+
+priv fn is_text_type(ext: str) -> bool {
+    for t in TEXT_TYPES { if t == ext { return true } }
+    false
+}
+
+priv fn extension(name: str) -> str {
+    let cut = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { cut = i } }
+    let tail: str = name[cut..].clone()
+    std.text.ascii_lower_str(tail)
+}
+
+priv fn load_preview(h: u64, arr: u64) needs { Native, std.Unsafe } {
+    drop_preview(h)
+    if arr == 0 { return }
+    let item = array_item(arr, 0)
+    defer release(item)
+    let lines: Vec<str> = [item_name(item, NAME_NORMAL)]
+    for d in DETAILS {
+        let v = property_text(item, d.1)
+        if v.len() > 0 { lines.push("${d.0}: $v") }
+    }
+    let gen = std.hot.with_box_mut<App, u64>(app_box(h)) { mut a =>
+        a.pv_lines = lines.clone()
+        a.pv_gen
+    }
+    let out = zalloc(8)
+    defer free(out)
+    if !hr_ok(com3(item, 5, NAME_FILESYSTEM, out)) { return }
+    let path = get64(out, 0)
+    // Offline and cloud-only files stay where they are: previewing must not download them.
+    let attrs = lo(Os.GetFileAttributesW(path))
+    if attrs == 0xFFFF_FFFF || (attrs & 0x0044_1000) != 0 {
+        Os.CoTaskMemFree(path)
+        return
+    }
+    if (attrs & 0x10) == 0 && start_handler(h, item, path) {
+        Os.CoTaskMemFree(path)
+        layout_preview(h)
+        return
+    }
+    let job = zalloc(24)
+    put64(job, 0, h)
+    put64(job, 8, path)
+    put64(job, 16, gen)
+    let t = Os.CreateThread(0, 0, Os.thumb_thread_ptr().raw(), job, 0, 0)
+    if t != 0 { Os.CloseHandle(t) }
+}
+
+/// The preview handler registered for `ext`, or an empty string.
+priv fn handler_for(ext: str) -> str needs { Native, std.Unsafe } {
+    let e = wide(ext)
+    let k = wide(IID_PREVIEW)
+    let buf = zalloc(256)
+    let n = zalloc(4)
+    put32(n, 0, 127)
+    let got = hr_ok(Os.AssocQueryStringW(4, 16, e, k, buf, n))
+    let s = if got { text_at(buf) } else { "" }
+    free(e)
+    free(k)
+    free(buf)
+    free(n)
+    s
+}
+
+/// Whether Windows marked the file as downloaded.
+priv fn from_internet(path: str) -> bool needs { Native, std.Unsafe } {
+    let w = wide("$path:Zone.Identifier")
+    defer free(w)
+    lo(Os.GetFileAttributesW(w)) != 0xFFFF_FFFF
+}
+
+priv fn start_handler(h: u64, item: u64, path: u64) -> bool needs { Native, std.Unsafe } {
+    let info = zalloc(40)
+    defer free(info)
+    Os.GetFileAttributesExW(path, 0, info)
+    let bytes = (get32(info, 28) << 32) | get32(info, 32)
+    if bytes > settings(h).preview_limit_mb * 1_048_576 { return false }
+    let ext = extension(text_at(path))
+    if ext.len() == 0 { return false }
+    // Web pages can load remote pictures, so one that came from the internet is shown as text.
+    let web = ext == ".html" || ext == ".htm" || ext == ".svg" || ext == ".mht" || ext == ".mhtml"
+    // shortcut: Windows cannot draw SVG, so BFE shows its source; Direct2D's SVG support would lift it.
+    let id = if web && from_internet(text_at(path)) { handler_for(".txt") } else { handler_for(ext) }
+    if id.len() == 0 && is_text_type(ext) { id = handler_for(".txt") }
+    if id.len() == 0 { return false }
+    let p = create_in(id, IID_PREVIEW, 4)
+    if p == 0 { return false }
+    let ready = init_handler(p, item, path)
+    let rc = zalloc(16)
+    defer free(rc)
+    put_rect(rc, preview_box(h))
+    let host = ui(h).preview
+    if !ready || !hr_ok(com3(p, 3, host, rc)) || !hr_ok(com1(p, 5)) {
+        com1(p, 6)
+        release(p)
+        return false
+    }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.pv_handler = p }
+    true
+}
+
+/// Hands the file over read-only: as a stream if the handler takes one, else an item or a path.
+priv fn init_handler(p: u64, item: u64, path: u64) -> bool needs { Native, std.Unsafe } {
+    for i in 0..3 {
+        let init = qi(p, INITS[i])
+        if init == 0 { continue }
+        defer release(init)
+        if i > 0 { return hr_ok(com3(init, 3, if i == 1 { item } else { path }, 0)) }
+        let out = zalloc(8)
+        defer free(out)
+        if !hr_ok(Os.SHCreateStreamOnFileEx(path, 0x40, 0, 0, 0, out)) { return false }
+        let stream = get64(out, 0)
+        defer release(stream)
+        return hr_ok(com3(init, 3, stream, 0))
+    }
+    false
+}
+
+@c_fn("bfe_thumb_thread")
+pub fn thumb_thread(job: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        Os.OleInitialize(0)
+        let g = guid(IID_IMAGE)
+        let out = zalloc(8)
+        if hr_ok(Os.SHCreateItemFromParsingName(get64(job, 8), 0, g, out)) {
+            let f = get64(out, 0)
+            put64(out, 0, 0)
+            // A SIZE of 512 by 512 fits one register.
+            if hr_ok(com4(f, 3, (512 << 32) | 512, 0, out)) {
+                let sent = lo(Os.PostMessageW(get64(job, 0), WM_THUMBNAIL, get64(job, 16), get64(out, 0)))
+                if sent == 0 { Os.DeleteObject(get64(out, 0)) }
+            }
+            release(f)
+        }
+        Os.CoTaskMemFree(get64(job, 8))
+        free(g)
+        free(out)
+        free(job)
+        Os.OleUninitialize()
+        0
+    } }
+}
+
+/// Keeps a finished thumbnail unless the selection has moved on.
+pub fn thumbnail_ready(h: u64, gen: u64, bmp: u64) needs { Native } {
+    let kept = std.hot.with_box_mut<App, bool>(app_box(h)) { mut a =>
+        let fresh = a.pv_gen == gen && a.pv_bitmap == 0
+        if fresh { a.pv_bitmap = bmp }
+        fresh
+    }
+    if kept { Os.InvalidateRect(h, 0, 0) } else { Os.DeleteObject(bmp) }
+}
+
+/// The picture area inside the pane, relative to the handler's host window.
+priv fn preview_box(h: u64) -> Rect needs { Native, std.Unsafe } {
+    let z = zones(h).preview
+    Rect { w: sub(z.w, px(ui(h), 16)), h: z.h * 6 / 10 }
+}
+
+pub fn layout_preview(h: u64) needs { Native, std.Unsafe } {
+    let u = ui(h)
+    let z = zones(h).preview
+    let handler = std.hot.with_box<App, u64>(app_box(h)) { a => a.pv_handler }
+    if handler == 0 || z.w == 0 {
+        Os.ShowWindow(u.preview, 0)
+        return
+    }
+    let b = preview_box(h)
+    place(u.preview, Rect { x: z.x + px(u, 8), y: z.y + px(u, 8), w: b.w, h: b.h })
+    Os.ShowWindow(u.preview, 5)
+    let rc = zalloc(16)
+    put_rect(rc, b)
+    com2(handler, 4, rc)
+    free(rc)
+}
+
+pub fn paint_preview(h: u64, dc: u64, z: Rect) needs { Native, std.Unsafe } {
+    let u = ui(h)
+    let t = colors(u)
+    let (bmp, lines): (u64, Vec<str>) = std.hot.with_box<App, (u64, Vec<str>)>(app_box(h)) { a => (a.pv_bitmap, a.pv_lines.clone()) }
+    let b = preview_box(h)
+    let pad = px(u, 8)
+    if lines.len() == 0 {
+        draw_text(dc, u.font, "Select a file to preview", Rect { x: z.x, y: z.y, w: z.w, h: z.h }, t.dim, 0x25)
+        return
+    }
+    if bmp != 0 {
+        let info = zalloc(32)
+        Os.GetObjectW(bmp, 32, info)
+        let (w, hh) = (std.num.max(get32(info, 4), 1), std.num.max(get32(info, 8), 1))
+        free(info)
+        let fit_w = std.num.min(b.w, b.h * w / hh)
+        let fit_h = fit_w * hh / w
+        let src = Os.CreateCompatibleDC(dc)
+        let was = Os.SelectObject(src, bmp)
+        Os.GdiAlphaBlend(dc, z.x + pad + (b.w - fit_w) / 2, z.y + pad + sub(b.h, fit_h) / 2, fit_w, fit_h, src, 0, 0, w, hh, 0x01FF_0000)
+        Os.SelectObject(src, was)
+        Os.DeleteDC(src)
+    }
+    let y = z.y + b.h + pad * 2
+    for i in 0..lines.len() {
+        draw_text(dc, u.font, lines[i], Rect { x: z.x + pad, y: y, w: sub(z.w, pad * 2), h: px(u, 22) }, if i == 0 { t.text } else { t.dim }, 0x8024)
+        y += px(u, if i == 0 { 28 } else { 22 })
+    }
+}

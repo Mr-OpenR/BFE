@@ -1,0 +1,167 @@
+/// Directory walking, file reading and hashing for worker threads.
+namespace bfe
+
+pub const ATTR_DIR: u64 = 0x10
+priv const ATTR_REPARSE: u64 = 0x400
+pub const BLOCK: u64 = 1_048_576
+
+/// `link` marks junctions and symbolic links. Cloud placeholders such as OneDrive files also carry
+/// a reparse point but behave as ordinary files, so they do not count.
+pub struct Entry { path: str, name: str, attrs: u64, size: u64, modified: u64, link: bool }
+pub fn is_dir(e: Entry) -> bool { (e.attrs & ATTR_DIR) != 0 }
+
+/// `path` in the `\\?\` form, which has no 260-character limit.
+pub fn long_path(path: str) -> str {
+    if path.starts_with("\\\\?\\") { return path.clone() }
+    if path.starts_with("\\\\") { return "\\\\?\\UNC\\${path[2..]}" }
+    "\\\\?\\$path"
+}
+pub fn join(dir: str, name: str) -> str { if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" } }
+pub fn base_name(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' { cut = i + 1 } }
+    path[cut..path.len()].clone()
+}
+/// Splits `name.ext` into `name` and `.ext`. A leading dot does not start an extension.
+pub fn split_ext(name: str) -> (str, str) {
+    let cut = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { cut = i } }
+    (name[0..cut].clone(), name[cut..name.len()].clone())
+}
+/// False for a name BFE could not convert exactly. Such files are listed but never changed.
+pub fn exact(path: str) -> bool { !path.contains("\u{FFFD}") }
+
+pub fn last_error() -> u64 needs { Native } { Os.GetLastError().to_u64() }
+
+priv fn entry_at(data: u64, path: str, name: str) -> Entry needs { std.Unsafe } {
+    let attrs = get32(data, 0)
+    Entry {
+        path: path.clone(), name: name.clone(), attrs: attrs,
+        size: (get32(data, 28) << 32) | get32(data, 32), modified: (get32(data, 24) << 32) | get32(data, 20),
+        // The name-surrogate bit of the reparse tag: this entry stands for another location.
+        link: (attrs & ATTR_REPARSE) != 0 && (get32(data, 36) & 0x2000_0000) != 0,
+    }
+}
+
+/// The entries of one folder, or the Win32 error that stopped the listing.
+pub fn list_dir(dir: str) -> Result<Vec<Entry>, u64> needs { Native, std.Unsafe } {
+    let pattern = wide(join(long_path(dir), "*"))
+    defer free(pattern)
+    let data = zalloc(592)
+    defer free(data)
+    let out: Vec<Entry> = []
+    // Basic information without short names, read in large batches.
+    let f = Os.FindFirstFileExW(pattern, 1, data, 0, 0, 2)
+    // An empty drive root has no `.` entry and reports "file not found".
+    if f == std.u64.MAX { return if last_error() == 2 { .Ok(move out) } else { .Err(last_error()) } }
+    loop {
+        let name = text_at(data + 44)
+        if name != "." && name != ".." { out.push(entry_at(data, join(dir, name), name)) }
+        if lo(Os.FindNextFileW(f, data)) == 0 { break }
+    }
+    let code = last_error()
+    Os.FindClose(f)
+    if code != 18 { return .Err(code) }
+    .Ok(move out)
+}
+
+/// What one path is, or `None` when it cannot be read.
+pub fn stat_path(path: str) -> Option<Entry> needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    let d = zalloc(592)
+    defer free(d)
+    // Drive and share roots have no directory entry, so ask for their attributes instead.
+    let f = Os.FindFirstFileExW(w, 1, d, 0, 0, 0)
+    if f != std.u64.MAX { Os.FindClose(f) } else if lo(Os.GetFileAttributesExW(w, 0, d)) == 0 { return .None }
+    .Some(entry_at(d, path, base_name(path)))
+}
+
+/// A depth-first walk, one folder at a time, so memory stays small on trees with millions of files.
+pub struct Walker { todo: Vec<str>, folders: u64 = 0, failed: Vec<str> = [] }
+
+/// The next folder's entries, or `None` at the end. Links are returned but never followed.
+pub fn next_folder(mut w: Walker) -> Option<Vec<Entry>> needs { Native, std.Unsafe } {
+    if w.todo.len() == 0 { return .None }
+    let dir = w.todo.pop() ?? ""
+    w.folders += 1
+    match list_dir(dir) {
+        .Ok(list) => {
+            for e in list { if is_dir(e) && !e.link { w.todo.push(e.path.clone()) } }
+            .Some(list.clone())
+        }
+        .Err(code) => {
+            w.failed.push("$dir: ${error_text(code)}")
+            .Some([])
+        }
+    }
+}
+
+/// Opens a file for sequential reading, sharing it with every other program.
+pub fn open_read(path: str) -> Result<u64, u64> needs { Native, std.Unsafe } {
+    let w = wide(long_path(path))
+    defer free(w)
+    let f = Os.CreateFileW(w, 0x8000_0000, 7, 0, 3, 0x0800_0000, 0)
+    if f == std.u64.MAX { .Err(last_error()) } else { .Ok(f) }
+}
+/// Reads up to `cap` bytes into `buf`: the count, 0 at the end, or an error.
+pub fn read_some(f: u64, buf: u64, cap: u64) -> Result<u64, u64> needs { Native, std.Unsafe } {
+    let n = zalloc(4)
+    defer free(n)
+    if lo(Os.ReadFile(f, buf, cap, n, 0)) == 0 { return .Err(last_error()) }
+    .Ok(get32(n, 0))
+}
+/// Appends `n` bytes of native memory to `out`.
+pub fn take_bytes(mut out: std.bytes.Bytes, p: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i + 8 <= n {
+        out.push_u64_le(get64(p, i))
+        i += 8
+    }
+    while i < n {
+        out.push_byte(std.ffi.Ptr.from_raw<u8>(p + i).read())
+        i += 1
+    }
+}
+
+/// A digest from Windows' own cryptography (CNG), as lower-case hex, or a Win32 error.
+/// `algorithm` is "MD5", "SHA1", "SHA256" or "SHA512".
+pub fn hash_file(path: str, algorithm: str, ctl: u64) -> Result<str, u64> needs { Native, std.Unsafe } {
+    let f = match open_read(path) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    defer Os.CloseHandle(f)
+    let alg = zalloc(8)
+    defer free(alg)
+    let id = wide(algorithm)
+    defer free(id)
+    if !hr_ok(Os.BCryptOpenAlgorithmProvider(alg, id, 0, 0)) { return .Err(50) }
+    defer Os.BCryptCloseAlgorithmProvider(get64(alg, 0), 0)
+    let hash = zalloc(8)
+    defer free(hash)
+    if !hr_ok(Os.BCryptCreateHash(get64(alg, 0), hash, 0, 0, 0, 0, 0)) { return .Err(50) }
+    defer Os.BCryptDestroyHash(get64(hash, 0))
+    let buf = zalloc(BLOCK)
+    defer free(buf)
+    loop {
+        let n = match read_some(f, buf, BLOCK) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if n == 0 { break }
+        if stopped(ctl) { return .Err(1223) }
+        Os.BCryptHashData(get64(hash, 0), buf, n, 0)
+    }
+    let size: u64 = if algorithm == "MD5" { 16 } else if algorithm == "SHA1" { 20 } else if algorithm == "SHA256" { 32 } else { 64 }
+    if !hr_ok(Os.BCryptFinishHash(get64(hash, 0), buf, size, 0)) { return .Err(50) }
+    let digest = std.bytes.Bytes.new()
+    take_bytes(mut digest, buf, size)
+    .Ok(std.enc.hex_str(digest.view_of()))
+}
+
+/// A file time in the user's own short date and time format.
+pub fn stamp_text(filetime: u64) -> str needs { Native, std.Unsafe } {
+    let ft = zalloc(8)
+    defer free(ft)
+    let buf = zalloc(256)
+    defer free(buf)
+    put64(ft, 0, filetime)
+    Os.SHFormatDateTimeW(ft, 0, buf, 127)
+    // Windows wraps the date in invisible direction marks.
+    text_at(buf).replace("\u{200E}", "").replace("\u{200F}", "")
+}

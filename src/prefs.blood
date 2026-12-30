@@ -1,0 +1,459 @@
+/// The settings window: categories on the left, one table-driven page of controls on the right.
+/// Every change is applied and saved at once.
+namespace bfe
+
+const PAGES: [str; 17] = ["General", "Appearance", "Navigation", "Files and folders", "Search", "Preview", "Thumbnails", "File operations", "Transfers", "Archives", "Context menus", "Keyboard shortcuts", "Storage", "Performance", "Privacy and security", "Advanced", "About"]
+const PAGE_KEYS: u64 = 11
+
+const R_CHECK: u64 = 0
+const R_TEXT: u64 = 1
+const R_CHOICE: u64 = 2
+const R_BUTTON: u64 = 3
+const R_NOTE: u64 = 4
+struct Row { page: u64, kind: u64, key: str, text: str, options: str = "" }
+
+const ROWS: [Row; 50] = [
+    Row { page: 0, kind: R_TEXT, key: "startup", text: "Home folder (a path, or a name such as shell:Downloads)" },
+    Row { page: 0, kind: R_CHECK, key: "restore", text: "Reopen my tabs when BFE starts" },
+    Row { page: 0, kind: R_CHECK, key: "signin", text: "Start BFE when I sign in to Windows" },
+    Row { page: 0, kind: R_CHECK, key: "default", text: "Open folders in BFE by default" },
+    Row { page: 0, kind: R_NOTE, key: "", text: "Windows Explorer stays installed and stays the Windows shell. Turning this off restores the previous behaviour." },
+    Row { page: 0, kind: R_BUTTON, key: "explorer", text: "Open Windows Explorer" },
+    Row { page: 1, kind: R_CHOICE, key: "theme", text: "Theme", options: "system/light/dark" },
+    Row { page: 1, kind: R_CHECK, key: "compact", text: "Compact spacing" },
+    Row { page: 1, kind: R_CHECK, key: "status", text: "Show the status bar" },
+    Row { page: 2, kind: R_CHECK, key: "tree", text: "Show the navigation pane" },
+    Row { page: 2, kind: R_CHOICE, key: "tree_width", text: "Navigation pane width", options: "180/240/300/360/420" },
+    Row { page: 2, kind: R_CHECK, key: "tab_here", text: "Open new tabs in the current folder" },
+    Row { page: 3, kind: R_CHECK, key: "shell:hidden", text: "Show hidden items" },
+    Row { page: 3, kind: R_CHECK, key: "shell:extensions", text: "Show file name extensions" },
+    Row { page: 3, kind: R_CHECK, key: "shell:system", text: "Show protected operating system files" },
+    Row { page: 3, kind: R_CHECK, key: "shell:checks", text: "Use check boxes to select items" },
+    Row { page: 3, kind: R_NOTE, key: "", text: "Windows shares these settings between BFE and Windows Explorer." },
+    Row { page: 4, kind: R_CHOICE, key: "scope", text: "Search in", options: "This folder/Everywhere" },
+    Row { page: 4, kind: R_CHECK, key: "keep_searches", text: "Remember recent searches" },
+    Row { page: 4, kind: R_BUTTON, key: "clear_searches", text: "Clear recent searches" },
+    Row { page: 4, kind: R_BUTTON, key: "indexing", text: "Windows indexing options" },
+    Row { page: 5, kind: R_CHECK, key: "preview", text: "Show the preview pane" },
+    Row { page: 5, kind: R_CHOICE, key: "preview_mb", text: "Largest file to preview, in MB", options: "16/64/256/1024" },
+    Row { page: 5, kind: R_NOTE, key: "", text: "Previews come from the preview handlers installed in Windows, each in a separate process. Files are never opened or run." },
+    Row { page: 6, kind: R_CHECK, key: "shell:thumbs", text: "Show thumbnails instead of icons" },
+    Row { page: 6, kind: R_BUTTON, key: "cleanup", text: "Clear the thumbnail cache with Disk Cleanup" },
+    Row { page: 6, kind: R_NOTE, key: "", text: "Windows shares its thumbnail setting and cache between BFE and Windows Explorer." },
+    Row { page: 7, kind: R_CHECK, key: "shell:confirm", text: "Ask before moving files to the Recycle Bin" },
+    Row { page: 7, kind: R_CHOICE, key: "conflict", text: "When a file exists in Copy to and Move to", options: "Rename/Skip/Replace" },
+    Row { page: 8, kind: R_CHECK, key: "queue", text: "Run Copy to and Move to transfers one at a time" },
+    Row { page: 8, kind: R_CHECK, key: "flash", text: "Flash the taskbar button when a task finishes" },
+    Row { page: 9, kind: R_CHOICE, key: "archive", text: "Format for new archives", options: "zip/7z/tar/tar.gz/tar.bz2/tar.xz" },
+    Row { page: 9, kind: R_CHECK, key: "show_extracted", text: "Open the folder after extracting" },
+    Row { page: 10, kind: R_CHECK, key: "menus", text: "Add \"Open in BFE\" to folder menus in Windows" },
+    Row { page: 10, kind: R_NOTE, key: "", text: "Menus in BFE come from Windows and include the entries other programs add." },
+    Row { page: 12, kind: R_CHECK, key: "low_space", text: "Warn in the status bar when a drive is almost full" },
+    Row { page: 12, kind: R_BUTTON, key: "drives", text: "Show all drives" },
+    Row { page: 12, kind: R_BUTTON, key: "storage", text: "Windows storage settings" },
+    Row { page: 13, kind: R_CHECK, key: "background", text: "Run tools at a lower priority, so other programs stay fast" },
+    Row { page: 13, kind: R_NOTE, key: "", text: "Copies, searches and other tools always run apart from the window, so it never waits for them." },
+    Row { page: 14, kind: R_CHECK, key: "keep_log", text: "Keep an activity history on this computer" },
+    Row { page: 14, kind: R_BUTTON, key: "clear_log", text: "Clear the activity history" },
+    Row { page: 14, kind: R_NOTE, key: "", text: "BFE sends no telemetry and makes no network connections of its own. Windows connects when you open a network folder." },
+    Row { page: 15, kind: R_BUTTON, key: "export", text: "Export settings" },
+    Row { page: 15, kind: R_BUTTON, key: "import", text: "Import settings" },
+    Row { page: 15, kind: R_BUTTON, key: "reset", text: "Reset all settings" },
+    Row { page: 15, kind: R_BUTTON, key: "folder", text: "Open the settings folder" },
+    Row { page: 16, kind: R_NOTE, key: "", text: "BFE 0.1.0. A file explorer for Windows, written in Blood." },
+    Row { page: 16, kind: R_NOTE, key: "", text: "Copyright (c) 2026 Muhammad Rehan Saghir. Released under the MIT License." },
+    Row { page: 16, kind: R_BUTTON, key: "license", text: "Licenses" },
+]
+
+struct Prefs { owner: u64, list: u64, page: u64 = 0, font: u64, controls: Vec<(u64, u64)> = [], loose: Vec<u64> = [], closing: bool = false }
+
+const ID_ROW: u64 = 200
+const ID_LIST: u64 = 100
+const ID_COMMAND: u64 = 101
+const ID_HOTKEY: u64 = 102
+const ID_ON_BAR: u64 = 103
+const ID_SET_KEY: u64 = 104
+const ID_RESET_KEYS: u64 = 105
+
+priv fn yes(b: bool) -> str { if b { "1" } else { "0" } }
+
+/// A setting's current value as text; checks use "1" and "0".
+pub fn pref_value(h: u64, key: str) -> str needs { Native, std.Unsafe } {
+    let s = settings(h)
+    if key == "shell:thumbs" { return yes(!shell_flag("icons_only")) }
+    if key == "shell:confirm" { return yes(!shell_flag("no_confirm")) }
+    if key.starts_with("shell:") { return yes(shell_flag(key[6..key.len()].clone())) }
+    match key {
+        "startup" => s.startup.clone(), "restore" => yes(s.restore_session)
+        "signin" => yes(starts_at_sign_in()), "default" => yes(opens_by_default()), "menus" => yes(in_menus())
+        "theme" => s.theme.clone(), "compact" => yes(s.compact), "status" => yes(s.show_status)
+        "tree" => yes(s.show_tree), "tree_width" => "${s.tree_width}", "tab_here" => yes(s.tab_here)
+        "scope" => if s.search_everywhere { "Everywhere" } else { "This folder" }
+        "keep_searches" => yes(s.keep_searches)
+        "preview" => yes(s.show_preview), "preview_mb" => "${s.preview_limit_mb}"
+        "conflict" => s.conflict.clone(), "queue" => yes(s.queue), "flash" => yes(s.flash)
+        "archive" => s.archive.clone(), "show_extracted" => yes(s.show_extracted)
+        "low_space" => yes(s.low_space), "background" => yes(s.background), "keep_log" => yes(s.keep_log)
+        _ => ""
+    }
+}
+
+/// Changes one setting and applies it. False when Windows refused.
+pub fn set_pref(h: u64, key: str, value: str) -> bool needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let on = value == "1"
+    if key.starts_with("shell:") {
+        if key == "shell:thumbs" { set_shell_flag("icons_only", !on) } else if key == "shell:confirm" { set_shell_flag("no_confirm", !on) } else { set_shell_flag(key[6..key.len()].clone(), on) }
+        refresh(h)
+        return true
+    }
+    if key == "signin" { return start_at_sign_in(on) }
+    if key == "default" { return open_by_default(on) }
+    if key == "menus" { return add_to_menus(on) }
+    if key == "preview" && on != settings(h).show_preview { toggle_preview(h) }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => assign(mut a.set, key, value, on) }
+    if key == "theme" { retheme(h) } else { layout(h) }
+    commit_settings(h)
+}
+priv fn assign(mut s: Settings, key: str, value: str, on: bool) {
+    match key {
+        "startup" => { if value.len() > 0 { s.startup = value.clone() } }
+        "restore" => { s.restore_session = on }
+        "theme" => { s.theme = value.clone() }
+        "compact" => { s.compact = on }
+        "status" => { s.show_status = on }
+        "tree" => { s.show_tree = on }
+        "tree_width" => { s.tree_width = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => 240 } }
+        "tab_here" => { s.tab_here = on }
+        "scope" => { s.search_everywhere = value == "Everywhere" }
+        "keep_searches" => {
+            s.keep_searches = on
+            if !on { s.recent_searches = [] }
+        }
+        "preview_mb" => { s.preview_limit_mb = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => 64 } }
+        "conflict" => { s.conflict = value.clone() }
+        "queue" => { s.queue = on }
+        "flash" => { s.flash = on }
+        "archive" => { s.archive = value.clone() }
+        "show_extracted" => { s.show_extracted = on }
+        "low_space" => { s.low_space = on }
+        "background" => { s.background = on }
+        "keep_log" => { s.keep_log = on }
+        _ => {}
+    }
+}
+
+/// Runs a system program or address without a file of the user's being involved.
+priv fn launch(h: u64, what: str, args: str) needs { Native, std.Unsafe } {
+    let w = wide(what)
+    defer free(w)
+    if !shell_run(h, "", w, args, "", 0) { tell(h, "Windows could not start $what", 0x30) }
+}
+
+priv fn press(w: u64, h: u64, key: str) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    match key {
+        "explorer" => launch(w, "${system_dir()}\\..\\explorer.exe", "")
+        "indexing" => launch(w, "${system_dir()}\\control.exe", "srchadmin.dll")
+        "cleanup" => launch(w, "${system_dir()}\\cleanmgr.exe", "")
+        "storage" => launch(w, "ms-settings:storagesense", "")
+        "drives" => open_tool(h, K_DRIVES)
+        "clear_searches" => {
+            std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.set.recent_searches = [] }
+            tell(w, if commit_settings(h) { "Recent searches cleared." } else { "The settings could not be saved." }, 0x40)
+        }
+        "clear_log" => {
+            let code = delete_file("${data_dir()}\\activity.log")
+            tell(w, if code == 0 || code == 2 || code == 3 { "The activity history is empty." } else { error_text(code) }, 0x40)
+        }
+        "folder" => open_tab(h, data_dir())
+        "license" => {
+            let path = "${exe_dir()}\\LICENSES.txt"
+            if stat_path(path) is .Some(_) { launch(w, "${system_dir()}\\notepad.exe", "\"$path\"") } else { tell(w, "BFE is released under the MIT License. LICENSES.txt, installed with BFE, holds the full text.", 0x40) }
+        }
+        "export" => {
+            let path = pick_file(w, true)
+            if path.len() == 0 { return }
+            let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(settings(h))))?; true } catch { std.sys.IoError { .. } => false }
+            tell(w, if ok { "Settings exported." } else { "The file could not be written." }, if ok { 0x40 } else { 0x30 })
+        }
+        "import" => import_from(w, h, pick_file(w, false))
+        "reset" => {
+            if alert(w, "Reset every BFE setting? Bookmarks, shortcuts and recent searches are removed too. Your files are not touched.", 0x134) != 6 { return }
+            if !adopt(h, Settings {}) { tell(w, "The settings could not be saved.", 0x30) }
+            show_page(w, 15)
+        }
+        _ => {}
+    }
+}
+priv fn import_from(w: u64, h: u64, path: str) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if path.len() == 0 { return }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return tell(w, "That file could not be read as text.", 0x30) }
+    let Option.Some(s) = decode_settings(text) else {
+        tell(w, "That file does not hold BFE settings.", 0x30)
+        return
+    }
+    if adopt(h, s.clone()) { tell(w, "Settings imported.", 0x40) } else { tell(w, "The settings are in use now but could not be saved.", 0x30) }
+}
+/// Replaces the settings but keeps this window's tabs.
+pub fn adopt(h: u64, move s: Settings) -> bool needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    drop_preview(h)
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.set = move s }
+    retheme(h)
+    rebuild_tools(h)
+    commit_settings(h)
+}
+
+pub fn open_prefs(h: u64) needs { Native, std.Unsafe } {
+    let u = ui(h)
+    let cls = wide("BfePrefs")
+    defer free(cls)
+    let title = wide("Settings - BFE")
+    defer free(title)
+    let open = Os.FindWindowExW(0, 0, cls, title)
+    if open != 0 && Os.GetWindowLongPtrW(open, neg(8)) == h {
+        let _ = Os.SetForegroundWindow(open)
+        return
+    }
+    let w = Os.CreateWindowExW(0, cls, title, 0x02CF_0000, 0x8000_0000, 0x8000_0000, px(u, 860), px(u, 560), h, 0, Os.GetModuleHandleW(0), 0)
+    if w == 0 { return }
+    let list = child(w, "LISTBOX", "", 0x1021_0101, ID_LIST)
+    let f = make_font(u.dpi, 14, "Segoe UI")
+    for p in PAGES {
+        let t = wide(p)
+        let _ = Os.SendMessageW(list, 0x180, 0, t)
+        free(t)
+    }
+    let _ = Os.SendMessageW(list, 0x30, f, 1)
+    let _ = Os.SendMessageW(list, 0x1A0, 0, px(u, 28))
+    dress(list, u.dark, "Explorer")
+    Os.SetWindowLongPtrW(w, neg(21), std.hot.box_new<Prefs>(Prefs { owner: h, list: list, font: f }))
+    title_bar(w, u.dark)
+    let _ = Os.SendMessageW(list, 0x186, 0, 0)
+    show_page(w, 0)
+    Os.ShowWindow(w, 5)
+    Os.SetFocus(list)
+}
+priv fn dress(c: u64, dark: bool, light: str) needs { Native, std.Unsafe } {
+    let t = wide(if dark { "DarkMode_Explorer" } else { light })
+    defer free(t)
+    Os.SetWindowTheme(c, t, 0)
+}
+
+priv fn prefs_owner(w: u64) -> u64 needs { Native } { std.hot.with_box<Prefs, u64>(app_box(w)) { p => p.owner } }
+
+/// Adds a control in the page's column at `y`. `row` is its index in `ROWS`, or `MAX`.
+priv fn put_control(w: u64, cls: str, text: str, style: u64, id: u64, r: Rect) -> u64 needs { Native, std.Unsafe } {
+    let c = child(w, cls, text, style, id)
+    let u = ui(prefs_owner(w))
+    let f = std.hot.with_box_mut<Prefs, u64>(app_box(w)) { mut p =>
+        p.loose.push(c)
+        p.font
+    }
+    let _ = Os.SendMessageW(c, 0x30, f, 1)
+    if u.dark {
+        // Themed check boxes ignore the text colour, so in dark mode they use the classic look.
+        let t = wide(if cls == "COMBOBOX" { "DarkMode_CFD" } else if (style & 0xF) == 3 && cls == "BUTTON" { "" } else { "DarkMode_Explorer" })
+        Os.SetWindowTheme(c, t, if (style & 0xF) == 3 && cls == "BUTTON" { t } else { 0 })
+        free(t)
+    }
+    place(c, r)
+    c
+}
+
+pub fn show_page(w: u64, page: u64) needs { Native, std.Unsafe } {
+    let old = std.hot.with_box_mut<Prefs, Vec<u64>>(app_box(w)) { mut p =>
+        p.page = page
+        p.controls = []
+        std.mem.replace(mut p.loose, [])
+    }
+    for c in old { Os.DestroyWindow(c) }
+    let h = prefs_owner(w)
+    let u = ui(h)
+    let c = client(w)
+    let left = px(u, 220)
+    place(std.hot.with_box<Prefs, u64>(app_box(w)) { p => p.list }, Rect { x: 0, y: 0, w: px(u, 200), h: c.h })
+    let wide_w = sub(c.w, left + px(u, 20))
+    let y = px(u, 16)
+    if page == PAGE_KEYS { key_page(w, h, Rect { x: left, y: y, w: wide_w, h: 0 }) }
+    for i in 0..ROWS.len() {
+        let r = ROWS[i].clone()
+        if r.page != page { continue }
+        y += row_control(w, h, i, r, Rect { x: left, y: y, w: wide_w, h: px(u, 28) }) + px(u, 10)
+    }
+    Os.InvalidateRect(w, 0, 1)
+}
+
+/// Creates the control for one row and returns the height it took.
+priv fn row_control(w: u64, h: u64, i: u64, r: Row, at: Rect) -> u64 needs { Native, std.Unsafe } {
+    let u = ui(h)
+    let value = pref_value(h, r.key)
+    if r.kind == R_NOTE {
+        put_control(w, "STATIC", r.text, 0x1000_0080, 0, Rect { x: at.x, y: at.y, w: at.w, h: px(u, 44) })
+        return px(u, 44)
+    }
+    if r.kind == R_BUTTON {
+        put_control(w, "BUTTON", r.text, 0x1001_0000, ID_ROW + i, Rect { x: at.x, y: at.y, w: std.num.min(at.w, px(u, 340)), h: px(u, 32) })
+        return px(u, 32)
+    }
+    if r.kind == R_CHECK {
+        let c = put_control(w, "BUTTON", r.text, 0x1001_0003, ID_ROW + i, at)
+        let _ = Os.SendMessageW(c, 0xF1, if value == "1" { 1 } else { 0 }, 0)
+        return at.h
+    }
+    // The label comes first, so screen readers read it for the control that follows.
+    put_control(w, "STATIC", r.text, 0x1000_0000, 0, Rect { x: at.x, y: at.y, w: at.w, h: px(u, 22) })
+    let below = Rect { x: at.x, y: at.y + px(u, 24), w: std.num.min(at.w, px(u, 420)), h: px(u, if r.kind == R_CHOICE { 260 } else { 26 }) }
+    if r.kind == R_TEXT {
+        put_control(w, "EDIT", value, 0x1081_0080, ID_ROW + i, below)
+        return px(u, 50)
+    }
+    let c = put_control(w, "COMBOBOX", "", 0x1021_0003, ID_ROW + i, below)
+    let at_i: u64 = 0
+    for o in r.options.split("/") {
+        add_choice(c, o)
+        if o == value { let _ = Os.SendMessageW(c, 0x14E, at_i, 0) }
+        at_i += 1
+    }
+    px(u, 50)
+}
+priv fn add_choice(c: u64, text: str) needs { Native, std.Unsafe } {
+    let t = wide(text)
+    defer free(t)
+    let _ = Os.SendMessageW(c, 0x143, 0, t)
+}
+
+// Shortcuts and toolbar
+
+priv fn key_page(w: u64, h: u64, at: Rect) needs { Native, std.Unsafe } {
+    let u = ui(h)
+    let line = px(u, 26)
+    let y = at.y
+    put_control(w, "STATIC", "Command", 0x1000_0000, 0, Rect { x: at.x, y: y, w: at.w, h: line })
+    let c = put_control(w, "COMBOBOX", "", 0x1021_0003, ID_COMMAND, Rect { x: at.x, y: y + line, w: px(u, 420), h: px(u, 360) })
+    for cmd in COMMANDS { add_choice(c, cmd.name) }
+    let _ = Os.SendMessageW(c, 0x14E, 0, 0)
+    y += px(u, 70)
+    put_control(w, "STATIC", "Shortcut", 0x1000_0000, 0, Rect { x: at.x, y: y, w: at.w, h: line })
+    put_control(w, "msctls_hotkey32", "", 0x1081_0000, ID_HOTKEY, Rect { x: at.x, y: y + line, w: px(u, 220), h: line })
+    put_control(w, "BUTTON", "Set shortcut", 0x1001_0000, ID_SET_KEY, Rect { x: at.x + px(u, 230), y: y + line - px(u, 2), w: px(u, 130), h: px(u, 30) })
+    y += px(u, 70)
+    put_control(w, "BUTTON", "Show this command on the toolbar", 0x1001_0003, ID_ON_BAR, Rect { x: at.x, y: y, w: at.w, h: line })
+    y += px(u, 44)
+    put_control(w, "STATIC", "Clear the box and press Set shortcut to remove one. Windows' own keys, such as Ctrl+C, always work in the file list.", 0x1000_0080, 0, Rect { x: at.x, y: y, w: at.w, h: px(u, 44) })
+    put_control(w, "BUTTON", "Reset shortcuts and toolbar", 0x1001_0000, ID_RESET_KEYS, Rect { x: at.x, y: y + px(u, 54), w: px(u, 260), h: px(u, 32) })
+    load_command(w)
+}
+priv fn chosen_command(w: u64) -> u64 needs { Native } { COMMANDS[std.num.min(lo(Os.SendMessageW(Os.GetDlgItem(w, ID_COMMAND), 0x147, 0, 0)), COMMANDS.len() - 1)].id }
+/// The hot-key control keeps Shift, Ctrl and Alt as 1, 2 and 4, and extended keys as 8.
+priv fn load_command(w: u64) needs { Native, std.Unsafe } {
+    let h = prefs_owner(w)
+    let id = chosen_command(w)
+    let k = key_of(h, id)
+    let mods = (if (k & SHIFT) != 0 { 1 } else { 0 }) + (if (k & CTRL) != 0 { 2 } else { 0 }) + (if (k & ALT) != 0 { 4 } else { 0 }) + (if extended(k & 0xFF) { 8 } else { 0 })
+    let _ = Os.SendMessageW(Os.GetDlgItem(w, ID_HOTKEY), 0x401, (k & 0xFF) | (mods << 8), 0)
+    let on = settings(h).toolbar.contains(id)
+    Os.EnableWindow(Os.GetDlgItem(w, ID_ON_BAR), if fits_toolbar(id) { 1 } else { 0 })
+    let _ = Os.SendMessageW(Os.GetDlgItem(w, ID_ON_BAR), 0xF1, if on { 1 } else { 0 }, 0)
+}
+priv fn extended(vk: u64) -> bool { vk >= 0x21 && vk <= 0x2E }
+
+priv fn save_shortcut(w: u64) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let h = prefs_owner(w)
+    let id = chosen_command(w)
+    let raw = lo(Os.SendMessageW(Os.GetDlgItem(w, ID_HOTKEY), 0x402, 0, 0))
+    let mods = raw >> 8
+    let chord = (raw & 0xFF) + (if (mods & 1) != 0 { SHIFT } else { 0 }) + (if (mods & 2) != 0 { CTRL } else { 0 }) + (if (mods & 4) != 0 { ALT } else { 0 })
+    let vk = raw & 0xFF
+    if chord != 0 && (chord & (CTRL | ALT)) == 0 && !(vk >= 0x70 && vk <= 0x87) {
+        tell(w, "Use Ctrl, Alt or a function key, so typing still works.", 0x30)
+        return
+    }
+    let taken = if chord == 0 { 0 } else { command_for_key(h, chord) }
+    if taken != 0 && taken != id {
+        tell(w, "${key_name(chord)} already runs \"${command(taken).name}\".", 0x30)
+        return
+    }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.set.keys.retain({ k => k.id != id })
+        a.set.keys.push(KeyBind { id: id, key: chord })
+    }
+    let ok = commit_settings(h)
+    tell(w, if !ok { "The settings could not be saved." } else if chord == 0 { "Shortcut removed." } else { "${key_name(chord)} now runs \"${command(id).name}\"." }, 0x40)
+}
+
+priv fn prefs_command(w: u64, id: u64, code: u64) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let h = prefs_owner(w)
+    if id == ID_LIST && code == 1 { return show_page(w, lo(Os.SendMessageW(Os.GetDlgItem(w, ID_LIST), 0x188, 0, 0))) }
+    if id == ID_COMMAND && code == 1 { return load_command(w) }
+    if id == ID_SET_KEY && code == 0 { return save_shortcut(w) }
+    if id == ID_RESET_KEYS && code == 0 {
+        std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+            a.set.keys = []
+            a.set.toolbar = default_toolbar()
+        }
+        rebuild_tools(h)
+        let _ = commit_settings(h)
+        return load_command(w)
+    }
+    if id == ID_ON_BAR && code == 0 {
+        let cmd = chosen_command(w)
+        std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => if a.set.toolbar.contains(cmd) { a.set.toolbar.retain({ t => t != cmd }) } else { a.set.toolbar.push(cmd) } }
+        rebuild_tools(h)
+        let _ = commit_settings(h)
+        return
+    }
+    if id < ID_ROW || id >= ID_ROW + ROWS.len() { return }
+    let r = ROWS[id - ID_ROW].clone()
+    let c = Os.GetDlgItem(w, id)
+    if r.kind == R_BUTTON && code == 0 { return press(w, h, r.key) }
+    let changed = (r.kind == R_CHECK && code == 0) || (r.kind == R_CHOICE && code == 1) || (r.kind == R_TEXT && code == 0x200)
+    if !changed { return }
+    let value = if r.kind == R_CHECK { if lo(Os.SendMessageW(c, 0xF0, 0, 0)) == 1 { "1" } else { "0" } } else { window_text(c).trim() }
+    if value == pref_value(h, r.key) { return }
+    if r.key == "startup" && parse_pidl(value) == 0 {
+        set_text(c, settings(h).startup)
+        tell(w, "Windows cannot find $value.", 0x30)
+        return
+    }
+    if !set_pref(h, r.key, value) { tell(w, "Windows could not save that setting.", 0x30) }
+    // The theme change is already queued for the main window; this follows it.
+    if r.key == "theme" { let _ = Os.PostMessageW(w, WM_REDRESS, 0, 0) }
+    // The menu entry and the default action depend on each other.
+    if r.key == "default" || r.key == "menus" { show_page(w, r.page) }
+}
+
+const WM_REDRESS: u64 = 0x8005
+
+@c_fn("bfe_prefsproc")
+pub fn prefsproc(w: u64, m64: u64, wp: u64, lp: u64) -> u64 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Native } {
+        let m = lo(m64)
+        if app_box(w) == 0 { return Os.DefWindowProcW(w, m, wp, lp) }
+        if m == 0x05 {
+            show_page(w, std.hot.with_box<Prefs, u64>(app_box(w)) { p => p.page })
+            return 0
+        }
+        if m == WM_REDRESS {
+            let dark = ui(prefs_owner(w)).dark
+            title_bar(w, dark)
+            let (list, page): (u64, u64) = std.hot.with_box<Prefs, (u64, u64)>(app_box(w)) { p => (p.list, p.page) }
+            dress(list, dark, "Explorer")
+            show_page(w, page)
+            Os.RedrawWindow(w, 0, 0, 0x85)
+            return 0
+        }
+        if m == 0x14 { return fill_back(w, wp, ui(prefs_owner(w))) }
+        if m == 0x133 || m == 0x134 || m == 0x135 || m == 0x138 { return tool_colors(ui(prefs_owner(w)), wp, m == 0x138 || m == 0x135) }
+        if m == 0x111 {
+            if (wp & 0xFFFF) == 2 { Os.DestroyWindow(w) } else { prefs_command(w, wp & 0xFFFF, (wp >> 16) & 0xFFFF) }
+            return 0
+        }
+        if m == 0x82 {
+            let raw = app_box(w)
+            Os.SetWindowLongPtrW(w, neg(21), 0)
+            Os.DeleteObject(std.hot.with_box<Prefs, u64>(raw) { p => p.font })
+            std.hot.box_drop<Prefs>(raw)
+            return 0
+        }
+        Os.DefWindowProcW(w, m, wp, lp)
+    } } }
+}

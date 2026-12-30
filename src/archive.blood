@@ -1,0 +1,360 @@
+/// Archives through libarchive, the library behind Windows' own `tar` and archive folders, which
+/// Windows 10 1803 and later ship as `archiveint.dll`. It is found at run time; without it BFE
+/// says so. `tar.exe` itself is not used because it cannot take names outside the ANSI code page.
+///
+/// Names in an archive are untrusted. BFE writes the files itself, only below the chosen folder,
+/// never through links, and never over a file unless told to.
+namespace bfe
+
+struct Lib { dll: u64 }
+priv fn open_lib() -> Option<Lib> needs { Native, std.Unsafe } {
+    let n = wide("archiveint.dll")
+    defer free(n)
+    // Only from System32, so a file of that name elsewhere is never loaded.
+    let m = Os.LoadLibraryExW(n, 0, 0x800)
+    if m == 0 { .None } else { .Some(Lib { dll: m }) }
+}
+/// A NUL-terminated UTF-8 string in native memory; release it with `free`.
+priv fn narrow(s: str) -> u64 needs { Native, std.Unsafe } {
+    let p = zalloc(s.len() + 1)
+    for i in 0..s.len() { std.ffi.MutPtr.from_raw<u8>(p).write_at(i, s.byte(i)) }
+    p
+}
+priv fn narrow_at(p: u64) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while p != 0 && std.ffi.Ptr.from_raw<u8>(p + i).read() != 0 {
+        b.push_byte(std.ffi.Ptr.from_raw<u8>(p + i).read())
+        i += 1
+    }
+    b.to_str() ?? "unknown error"
+}
+priv fn at(l: Lib, name: str) -> u64 needs { Native, std.Unsafe } {
+    let n = narrow(name)
+    defer free(n)
+    let f = Os.GetProcAddress(l.dll, n)
+    assert f != 0
+    f
+}
+priv fn a1(l: Lib, name: str, a: u64) -> u64 needs { Native, std.Unsafe } { Fp.f1(at(l, name), a) }
+priv fn a2(l: Lib, name: str, a: u64, b: u64) -> u64 needs { Native, std.Unsafe } { Fp.f2(at(l, name), a, b) }
+priv fn a3(l: Lib, name: str, a: u64, b: u64, c: u64) -> u64 needs { Native, std.Unsafe } { Fp.f3(at(l, name), a, b, c) }
+/// libarchive returns 0 for success, 1 at the end and negative numbers for trouble.
+priv fn bad(code: u64) -> bool { int(code) < -20 }
+priv fn why(l: Lib, a: u64) -> str needs { Native, std.Unsafe } {
+    let s = narrow_at(a1(l, "archive_error_string", a))
+    if s.len() == 0 { "The archive is damaged or not supported" } else { s }
+}
+
+/// The path below the destination for an archive entry, or `None` when the name is unsafe:
+/// absolute, climbing out with `..`, naming a drive, stream or device, or not valid in Windows.
+pub fn safe_entry(name: str) -> Option<str> {
+    let out: Vec<str> = []
+    let clean = name.replace("\\", "/")
+    if clean.starts_with("/") { return .None }
+    for part in clean.split("/") {
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." || !valid_name(part) { return .None }
+        out.push(part.clone())
+    }
+    if out.len() == 0 { return .None }
+    .Some(std.text.join(out, "\\"))
+}
+
+/// `PathMatchSpec`: `*.txt;*.md`, on the whole path or on the file name.
+priv fn wanted(name: str, spec: str) -> bool needs { Native, std.Unsafe } {
+    if spec.len() == 0 { return true }
+    let s = wide(spec)
+    defer free(s)
+    for text in [name.clone(), base_name(name)] {
+        let n = wide(text)
+        defer free(n)
+        if lo(Os.PathMatchSpecW(n, s)) != 0 { return true }
+    }
+    false
+}
+
+pub fn job_unpack(j: Job) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let Option.Some(l) = open_lib() else { return note(j, "This version of Windows has no archive library") }
+    let mode = input(j, 1)
+    if mode == "Extract" && !is_absolute(input(j, 0)) { return note(j, "Enter the full path of the folder to extract to") }
+    for p in j.paths {
+        if stopped(j.ctl) { return note(j, "Stopped") }
+        let folder = if j.paths.len() > 1 { join(input(j, 0), archive_stem(base_name(p))) } else { input(j, 0) }
+        read_archive(j, l, p, mode, folder)
+    }
+}
+/// True for `C:\...` and `\\server\...`.
+pub fn is_absolute(path: str) -> bool { path.starts_with("\\\\") || (path.len() > 2 && path.byte(1) == ':' && path.byte(2) == '\\') }
+/// An archive's name without `.zip`, `.tar.gz` and so on.
+pub fn archive_stem(name: str) -> str {
+    let (stem, _) = split_ext(name)
+    if std.text.ascii_lower_str(stem).ends_with(".tar") { stem[0..(stem.len() - 4)].clone() } else { stem }
+}
+
+/// `mark` is the archive's own "from the internet" mark, passed on to every extracted file.
+struct Counts { files: u64 = 0, bytes: u64 = 0, trouble: u64 = 0, mark: str = "" }
+
+priv fn read_archive(j: Job, l: Lib, path: str, mode: str, folder: str) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let a = Fp.f0(at(l, "archive_read_new"))
+    defer { let _ = a1(l, "archive_read_free", a) }
+    let _ = a1(l, "archive_read_support_filter_all", a)
+    let _ = a1(l, "archive_read_support_format_all", a)
+    if input(j, 3).len() > 0 {
+        let pass = narrow(input(j, 3))
+        let _ = a2(l, "archive_read_add_passphrase", a, pass)
+        free(pass)
+    }
+    let w = wide(long_path(path))
+    defer free(w)
+    if bad(a3(l, "archive_read_open_filename_w", a, w, BLOCK)) { return note(j, "${base_name(path)}: ${why(l, a)}") }
+    let slot = zalloc(8)
+    defer free(slot)
+    let buf = zalloc(BLOCK)
+    defer free(buf)
+    let packed = match stat_path(path) { .Some(e) => e.size, .None => 0 }
+    let c = Counts {}
+    c.mark = read_mark(path)
+    loop {
+        if stopped(j.ctl) { return note(j, "Stopped after ${many(c.files, "file")}") }
+        let code = a2(l, "archive_read_next_header", a, slot)
+        if int(code) == 1 { break }
+        if bad(code) {
+            c.trouble += 1
+            row(j, "Error: ${why(l, a)}")
+            break
+        }
+        let e = get64(slot, 0)
+        let name = text_at(a1(l, "archive_entry_pathname_w", e))
+        if !wanted(name.replace("/", "\\"), input(j, 2)) { continue }
+        let kind = a1(l, "archive_entry_filetype", e) & 0xF000
+        if mode == "List" {
+            c.files += 1
+            c.bytes += a1(l, "archive_entry_size", e)
+            row(j, "$name\t${if kind == 0x4000 { "" } else { size_text(a1(l, "archive_entry_size", e)) }}")
+            continue
+        }
+        let result = one_entry(j, l, a, e, name, kind, if mode == "Test" { "" } else { folder }, buf, packed, mut c)
+        if result.len() > 0 {
+            c.trouble += 1
+            row(j, "$name\t$result")
+        } else { c.files += 1 }
+        if c.files % 16 == 0 { note(j, "${many(c.files, "file")}, ${size_text(c.bytes)}") }
+    }
+    let end = if c.trouble > 0 { "${many(c.trouble, "problem")}" } else { "no problems" }
+    if mode == "List" { return note(j, "${many(c.files, "item")}, ${size_text(c.bytes)}") }
+    if mode == "Test" { return note(j, "${many(c.files, "item")} tested, $end") }
+    log_line("Extracted ${many(c.files, "item")} from $path to $folder, $end")
+    if c.files > 0 && load_settings().show_extracted { show_folder(j, folder) }
+    note(j, "${many(c.files, "item")} extracted to $folder, $end")
+}
+
+/// The "from the internet" mark. Most files have none, and drives such as FAT cannot hold one.
+priv fn read_mark(path: str) -> str needs { Native, std.Unsafe } {
+    let Result.Ok(f) = open_read("$path:Zone.Identifier") else { return "" }
+    defer Os.CloseHandle(f)
+    let buf = zalloc(4096)
+    defer free(buf)
+    let Result.Ok(n) = read_some(f, buf, 4096) else { return "" }
+    let raw = std.bytes.Bytes.new()
+    take_bytes(mut raw, buf, n)
+    // Only the zone is passed on, not the addresses the mark can also hold.
+    let text = raw.to_str() catch { std.Malformed { .. } => return "" }
+    let at = text.find("ZoneId=") ?? text.len()
+    if at + 8 > text.len() { "" } else { "[ZoneTransfer]\r\nZoneId=${text[(at + 7)..(at + 8)]}\r\n" }
+}
+priv fn write_mark(path: str, mark: str) -> bool needs { Native, std.Unsafe } {
+    let w = wide(long_path("$path:Zone.Identifier"))
+    defer free(w)
+    let f = Os.CreateFileW(w, 0x4000_0000, 0, 0, 2, 0x80, 0)
+    // 123: the destination drive has no such marks, as on a FAT USB stick.
+    if f == std.u64.MAX { return last_error() == 123 }
+    defer Os.CloseHandle(f)
+    write_text_to(f, mark)
+}
+
+/// Extracts or, with an empty `folder`, only checks one entry. Returns what went wrong, or "".
+priv fn one_entry(j: Job, l: Lib, a: u64, e: u64, name: str, kind: u64, folder: str, buf: u64, packed: u64, mut c: Counts) -> str needs { Native, std.Unsafe } {
+    let dry = folder.len() == 0
+    if kind != 0x4000 && kind != 0x8000 { return "Left out: links and special files are not extracted" }
+    // A hard link arrives as an ordinary file with no data; writing it would lose the content.
+    if a1(l, "archive_entry_hardlink_w", e) != 0 { return "Left out: links and special files are not extracted" }
+    let Option.Some(rel) = safe_entry(name) else { return "Left out: the name is unsafe" }
+    let target = if dry { "" } else { join(folder, rel) }
+    if !dry {
+        let made = make_dirs(folder, if kind == 0x4000 { target.clone() } else { parent_dir(target) })
+        if made.len() > 0 { return made }
+    }
+    if kind == 0x4000 { return "" }
+    let replace = false
+    if !dry && stat_path(target) is .Some(_) {
+        if input(j, 4) == "Skip" { return "Skipped: a file exists" }
+        if input(j, 4) == "Rename" { target = free_path(target) } else { replace = true }
+    }
+    let part = if dry { "" } else { free_path("$target.bfe-part") }
+    let f: u64 = 0
+    if !dry {
+        let w = wide(long_path(part))
+        f = Os.CreateFileW(w, 0x4000_0000, 0, 0, 1, 0x80, 0)
+        free(w)
+        if f == std.u64.MAX { return error_text(last_error()) }
+    }
+    let problem = pump(j, l, a, f, buf, packed, mut c)
+    if dry { return problem }
+    if problem.len() == 0 && lo(a1(l, "archive_entry_mtime_is_set", e)) != 0 { set_time(f, a1(l, "archive_entry_mtime", e)) }
+    Os.CloseHandle(f)
+    if problem.len() == 0 && c.mark.len() > 0 && !write_mark(part, c.mark) { problem = "Left out: Windows' mark for files from the internet could not be set" }
+    if problem.len() == 0 {
+        let code = move_path(part, target, if replace { 1 } else { 0 })
+        if code != 0 { problem = error_text(code) }
+    }
+    if problem.len() > 0 { let _ = delete_file(part) }
+    problem
+}
+
+/// Copies the current entry's data to `f` (0 only checks it).
+priv fn pump(j: Job, l: Lib, a: u64, f: u64, buf: u64, packed: u64, mut c: Counts) -> str needs { Native, std.Unsafe } {
+    let n = zalloc(4)
+    defer free(n)
+    let read = at(l, "archive_read_data")
+    loop {
+        let got = Fp.f3(read, a, buf, BLOCK)
+        if got == 0 { return "" }
+        if (got >> 63) != 0 { return why(l, a) }
+        if stopped(j.ctl) { return "Stopped" }
+        c.bytes += got
+        // Real files rarely shrink a thousandfold; archives made to fill a disk always do.
+        if c.bytes > 1_073_741_824 && c.bytes / std.num.max(packed, 1) > 1000 { return "Stopped: this archive expands suspiciously far" }
+        if f != 0 && (lo(Os.WriteFile(f, buf, got, n, 0)) == 0 || get32(n, 0) != got) { return error_text(last_error()) }
+    }
+}
+
+/// Creates `dir` and its missing parents, refusing to pass through a link below `root`.
+priv fn make_dirs(root: str, dir: str) -> str needs { Native, std.Unsafe } {
+    if stat_path(dir) is .Some(e) {
+        if dir.len() > root.len() && e.link { return "Left out: the path passes through a link" }
+        if !is_dir(e) { return "A file is in the way of this folder" }
+        if dir.len() <= root.len() { return "" }
+        return make_dirs(root, parent_dir(dir))
+    }
+    let up = parent_dir(dir)
+    if up.len() < 2 || up.len() >= dir.len() { return "The destination is not a valid folder" }
+    let above = make_dirs(root, up)
+    if above.len() > 0 { return above }
+    let code = make_dir(dir)
+    if code == 0 { "" } else { error_text(code) }
+}
+
+const UNIX_EPOCH: u64 = 116_444_736_000_000_000
+priv fn set_time(f: u64, unix: u64) needs { Native, std.Unsafe } {
+    if unix > 100_000_000_000 { return }
+    let t = zalloc(8)
+    defer free(t)
+    put64(t, 0, UNIX_EPOCH + unix * 10_000_000)
+    let _ = Os.SetFileTime(f, 0, 0, t)
+}
+
+pub fn job_pack(j: Job) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let Option.Some(l) = open_lib() else { return note(j, "This version of Windows has no archive library") }
+    let target = input(j, 0)
+    let password = input(j, 1)
+    let low = std.text.ascii_lower_str(target)
+    if password.len() > 0 && !low.ends_with(".zip") { return note(j, "Only .zip archives can have a password") }
+    if stat_path(target) is .Some(_) { return note(j, "${base_name(target)} already exists. Choose another name.") }
+    if !is_absolute(target) || !valid_name(base_name(target)) { return note(j, "Enter the full path of the new archive") }
+    // Names are stored relative to one folder; search results can come from several.
+    for p in j.paths { if parent_dir(p) != parent_dir(j.paths[0]) { return note(j, "Select items from one folder only") } }
+    let a = Fp.f0(at(l, "archive_write_new"))
+    let part = free_path("$target.bfe-part")
+    let problem = write_archive(j, l, a, low, password, part, parent_dir(j.paths[0]))
+    if problem.len() == 0 && bad(a1(l, "archive_write_close", a)) { problem = why(l, a) }
+    let _ = a1(l, "archive_write_free", a)
+    if problem.len() == 0 {
+        let code = move_path(part, target, 8)
+        if code != 0 { problem = error_text(code) }
+    }
+    if problem.len() > 0 {
+        // Nothing to delete if the archive was never opened.
+        if stat_path(part) is .Some(_) { let _ = delete_file(part) }
+        return note(j, "No archive was created: $problem")
+    }
+    let size = match stat_path(target) { .Some(e) => e.size, .None => 0 }
+    log_line("Created $target, ${size_text(size)}")
+    note(j, "Created ${base_name(target)}, ${size_text(size)}")
+}
+
+priv fn write_archive(j: Job, l: Lib, a: u64, low: str, password: str, part: str, base: str) -> str needs { Native, std.Unsafe } {
+    let ext = narrow(low_ext(low))
+    defer free(ext)
+    if bad(a2(l, "archive_write_set_format_filter_by_ext", a, ext)) { return "use .zip, .7z, .tar, .tar.gz, .tar.bz2 or .tar.xz" }
+    let options = narrow(if password.len() > 0 { "hdrcharset=UTF-8,zip:encryption=aes256" } else { "hdrcharset=UTF-8" })
+    defer free(options)
+    let set = a2(l, "archive_write_set_options", a, options)
+    if password.len() > 0 {
+        if bad(set) { return "this Windows cannot encrypt archives" }
+        let pass = narrow(password)
+        defer free(pass)
+        if bad(a2(l, "archive_write_set_passphrase", a, pass)) { return why(l, a) }
+    }
+    let w = wide(long_path(part))
+    defer free(w)
+    if bad(a2(l, "archive_write_open_filename_w", a, w)) { return why(l, a) }
+    let (count, root): (u64, u64) = (0, if base.ends_with("\\") { base.len() } else { base.len() + 1 })
+    for p in j.paths {
+        if !exact(p) { return "${base_name(p)} has a name that cannot be stored" }
+        let Option.Some(top) = stat_path(p) else { return "${base_name(p)} no longer exists" }
+        let problem = add_file(j, l, a, top, root)
+        if problem.len() > 0 { return problem }
+        let walk = Walker { todo: if is_dir(top) && !top.link { [p.clone()] } else { [] } }
+        while next_folder(mut walk) is .Some(list) {
+            for e in list {
+                let trouble = add_file(j, l, a, e, root)
+                if trouble.len() > 0 { return trouble }
+                count += 1
+            }
+            note(j, "${many(count, "item")} added")
+        }
+        if walk.failed.len() > 0 { return walk.failed[0].clone() }
+    }
+    ""
+}
+priv fn low_ext(low: str) -> str {
+    for e in [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".7z", ".tar"] { if low.ends_with(e) { return "x$e" } }
+    "x.unknown"
+}
+
+/// Adds one file or folder. The archive is given up on any error, so it is never quietly partial.
+priv fn add_file(j: Job, l: Lib, a: u64, e: Entry, root: u64) -> str needs { Native, std.Unsafe } {
+    if e.link {
+        row(j, "${e.path}\tLeft out: links are not stored")
+        return ""
+    }
+    if !exact(e.path) { return "${e.name} has a name that cannot be stored" }
+    let entry = Fp.f0(at(l, "archive_entry_new"))
+    defer { let _ = a1(l, "archive_entry_free", entry) }
+    let rel = e.path[root..e.path.len()].clone().replace("\\", "/")
+    let name = wide(if is_dir(e) { "$rel/" } else { rel })
+    defer free(name)
+    let _ = a2(l, "archive_entry_copy_pathname_w", entry, name)
+    let _ = a2(l, "archive_entry_set_filetype", entry, if is_dir(e) { 0x4000 } else { 0x8000 })
+    let _ = a2(l, "archive_entry_set_perm", entry, if is_dir(e) { 0o755 } else { 0o644 })
+    let _ = a3(l, "archive_entry_set_mtime", entry, sub(e.modified, UNIX_EPOCH) / 10_000_000, 0)
+    let _ = a2(l, "archive_entry_set_size", entry, if is_dir(e) { 0 } else { e.size })
+    if is_dir(e) { return if bad(a2(l, "archive_write_header", a, entry)) { why(l, a) } else { "" } }
+    // Open before writing the header, so an unreadable file stops the job with its own reason.
+    let f = match open_read(e.path) { .Ok(v) => v, .Err(c) => return "${e.name}: ${error_text(c)}" }
+    defer Os.CloseHandle(f)
+    if bad(a2(l, "archive_write_header", a, entry)) { return why(l, a) }
+    let buf = zalloc(BLOCK)
+    defer free(buf)
+    let done: u64 = 0
+    loop {
+        if stopped(j.ctl) { return "it was stopped" }
+        let n = match read_some(f, buf, BLOCK) { .Ok(v) => v, .Err(c) => return "${e.name}: ${error_text(c)}" }
+        if n == 0 { break }
+        if (a3(l, "archive_write_data", a, buf, n) >> 63) != 0 { return why(l, a) }
+        done += n
+    }
+    row(j, "$rel\t${size_text(done)}")
+    if done == e.size { "" } else { "${e.name} changed while it was being read" }
+}

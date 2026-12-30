@@ -1,0 +1,146 @@
+/// Undo for deletions. The shell keeps an undo list for its own windows, but in tests from a
+/// hosted view it often did nothing, so BFE brings its own deletions back from the Recycle Bin.
+/// Everything else (paste, rename, move) goes to the shell's undo.
+namespace bfe
+
+const BIN: str = "shell:RecycleBinFolder"
+const BHID_ENUM: str = "{94F60519-2850-4924-AA5A-D15E84868039}"
+const IID_ENUM_ITEMS: str = "{70629033-E363-4A28-A567-0DB78006E6D7}"
+
+/// Remembers paths about to go to the Recycle Bin; an empty list forgets the last ones.
+pub fn note_deleted(h: u64, paths: Vec<str>) needs { Native } {
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.deleted = paths.clone()
+        a.restored = []
+    }
+}
+
+pub fn undo(h: u64) needs { Native, std.Unsafe } {
+    let gone: Vec<str> = []
+    let last = std.hot.with_box<App, Vec<str>>(app_box(h)) { a => a.deleted.clone() }
+    for p in last { if !on_disk(p) { gone.push(p.clone()) } }
+    note_deleted(h, [])
+    if gone.len() == 0 { return view_command(h, VIEW_UNDO) }
+    let again = gone.clone()
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.restored = again.clone() }
+    start(h, gone, true)
+}
+
+pub fn redo(h: u64) needs { Native, std.Unsafe } {
+    let back: Vec<str> = []
+    let last = std.hot.with_box<App, Vec<str>>(app_box(h)) { a => a.restored.clone() }
+    for p in last { if on_disk(p) { back.push(p.clone()) } }
+    if back.len() == 0 { return view_command(h, VIEW_REDO) }
+    note_deleted(h, back)
+    start(h, back, false)
+}
+
+priv fn on_disk(p: str) -> bool needs { Native, std.Unsafe } {
+    let w = wide(p)
+    defer free(w)
+    lo(Os.GetFileAttributesW(w)) != 0xFFFF_FFFF
+}
+
+pub struct UndoJob { h: u64, paths: Vec<str>, restore: bool }
+
+/// Runs on a thread: a Recycle Bin can hold many thousands of items.
+priv fn start(h: u64, paths: Vec<str>, restore: bool) needs { Native, std.Unsafe } {
+    let job = std.hot.box_new_shared<UndoJob>(UndoJob { h: h, paths: paths.clone(), restore: restore })
+    if lo(Os.SHCreateThread(Os.undo_thread_ptr().raw(), job, KEEP_PROCESS, 0)) == 0 {
+        std.hot.box_drop<UndoJob>(job)
+        say(h, "Windows could not start this task")
+    }
+}
+
+@c_fn("bfe_undo_thread")
+pub fn undo_thread(raw: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let j = std.hot.box_into_inner<UndoJob>(raw)
+        Os.OleInitialize(0)
+        let op = create(CLSID_FILE_OP, IID_FILE_OP)
+        if op != 0 {
+            // Allow undo and no confirmation: these files were in the bin, or are going back to it.
+            // Windows still asks if one would be deleted for good.
+            com2(op, 5, 0x2000_4050)
+            com2(op, 9, j.h)
+            let n = if j.restore { queue_restore(op, j.paths) } else { queue_delete(op, j.paths) }
+            if n > 0 { com1(op, 21) }
+            if n < j.paths.len() { tell(j.h, "${j.paths.len() - n} of ${j.paths.len()} items are no longer in the Recycle Bin.", 0x30) }
+            release(op)
+        }
+        Os.OleUninitialize()
+        0
+    } }
+}
+
+priv fn queue_delete(op: u64, paths: Vec<str>) -> u64 needs { Native, std.Unsafe } {
+    let n: u64 = 0
+    for p in paths {
+        let item = item_from_path(p)
+        if item != 0 && hr_ok(com3(op, 18, item, 0)) { n += 1 }
+        release(item)
+    }
+    n
+}
+
+/// One Recycle Bin item that matches a wanted path; the newest match wins.
+priv struct Found { item: u64 = 0, date: u64 = 0 }
+
+priv fn queue_restore(op: u64, paths: Vec<str>) -> u64 needs { Native, std.Unsafe } {
+    let found: Vec<Found> = []
+    for _ in paths { found.push(Found {}) }
+    let root = parse_pidl(BIN)
+    let bin = item_from_pidl(root)
+    Os.CoTaskMemFree(root)
+    if bin == 0 { return 0 }
+    let hid = guid(BHID_ENUM)
+    let iid = guid(IID_ENUM_ITEMS)
+    let out = zalloc(8)
+    let _ = com5(bin, 3, 0, hid, iid, out)
+    let list = get64(out, 0)
+    let name = wide("System.Recycle.DateDeleted")
+    let key = zalloc(24)
+    let _ = Os.PSGetPropertyKeyFromName(name, key)
+    let when = zalloc(8)
+    while list != 0 {
+        put64(out, 0, 0)
+        if lo(com4(list, 3, 1, out, 0)) != 0 { break }
+        let item = get64(out, 0)
+        let i = match_path(item, paths)
+        put64(when, 0, 0)
+        if i < paths.len() { let _ = com3(item, 15, key, when) }
+        if i < paths.len() && (found[i].item == 0 || get64(when, 0) > found[i].date) {
+            release(found[i].item)
+            found[i] = Found { item: item, date: get64(when, 0) }
+        } else { release(item) }
+    }
+    release(list)
+    release(bin)
+    for p in [hid, iid, out, name, key, when] { free(p) }
+    let n: u64 = 0
+    for i in 0..paths.len() {
+        if found[i].item == 0 { continue }
+        let dest = item_from_path(home_of(paths[i]))
+        let base = wide(base_name(paths[i]))
+        if dest != 0 && hr_ok(com5(op, 14, found[i].item, dest, base, 0)) { n += 1 }
+        free(base)
+        release(dest)
+        release(found[i].item)
+    }
+    n
+}
+
+/// The folder that held `path`, with the backslash a drive needs.
+pub fn home_of(path: str) -> str {
+    let dir = parent_dir(path)
+    if dir.ends_with(":") { "$dir\\" } else { dir }
+}
+
+/// The index of the wanted path this Recycle Bin item came from, or `paths.len()`. The bin names an
+/// item by its original path, without the extension when Windows is set to hide it.
+priv fn match_path(item: u64, paths: Vec<str>) -> u64 needs { Native, std.Unsafe } {
+    let shown = item_name(item, NAME_NORMAL)
+    let full = "$shown${split_ext(base_name(item_name(item, NAME_PARSING))).1}"
+    for i in 0..paths.len() { if paths[i] == shown || paths[i] == full { return i } }
+    paths.len()
+}

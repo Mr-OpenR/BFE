@@ -1,0 +1,233 @@
+/// Win32 imports. Every integer, handle and pointer crosses as `u64`: the Windows x64 calling
+/// convention gives each such argument a full 8-byte slot and ignores the unused upper bits.
+/// Results narrower than 64 bits leave the upper bits undefined, so read them with `lo` or `hr_ok`.
+namespace bfe
+
+pub extern service Os {
+    // user32: windows and messages
+    fn RegisterClassExW(p: u64) = "RegisterClassExW"
+    fn CreateWindowExW(ex: u64, cls: u64, title: u64, style: u64, x: u64, y: u64, w: u64, h: u64, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn DestroyWindow(h: u64) = "DestroyWindow"
+    fn DefWindowProcW(h: u64, m: u64, w: u64, l: u64) -> u64 = "DefWindowProcW"
+    fn GetMessageW(p: u64, h: u64, a: u64, b: u64) -> u64 = "GetMessageW"
+    fn TranslateMessage(p: u64) = "TranslateMessage"
+    fn DispatchMessageW(p: u64) = "DispatchMessageW"
+    fn IsDialogMessageW(h: u64, p: u64) -> u64 = "IsDialogMessageW"
+    fn PostQuitMessage(code: u64) = "PostQuitMessage"
+    fn SendMessageW(h: u64, m: u64, w: u64, l: u64) -> u64 = "SendMessageW"
+    fn PostMessageW(h: u64, m: u64, w: u64, l: u64) -> u64 = "PostMessageW"
+    fn ShowWindow(h: u64, n: u64) = "ShowWindow"
+    fn EnableWindow(h: u64, on: u64) = "EnableWindow"
+    fn SetWindowPos(h: u64, after: u64, x: u64, y: u64, w: u64, hh: u64, f: u64) = "SetWindowPos"
+    fn GetClientRect(h: u64, r: u64) = "GetClientRect"
+    fn GetWindowRect(h: u64, r: u64) = "GetWindowRect"
+    fn GetWindowPlacement(h: u64, p: u64) -> u64 = "GetWindowPlacement"
+    fn SetWindowPlacement(h: u64, p: u64) -> u64 = "SetWindowPlacement"
+    fn ScreenToClient(h: u64, p: u64) = "ScreenToClient"
+    fn InvalidateRect(h: u64, r: u64, erase: u64) = "InvalidateRect"
+    fn RedrawWindow(h: u64, r: u64, rgn: u64, f: u64) = "RedrawWindow"
+    fn BeginPaint(h: u64, ps: u64) -> u64 = "BeginPaint"
+    fn EndPaint(h: u64, ps: u64) = "EndPaint"
+    fn GetDC(h: u64) -> u64 = "GetDC"
+    fn ReleaseDC(h: u64, dc: u64) = "ReleaseDC"
+    fn FillRect(dc: u64, r: u64, br: u64) = "FillRect"
+    fn DrawTextW(dc: u64, s: u64, n: u64, r: u64, f: u64) = "DrawTextW"
+    fn SetFocus(h: u64) = "SetFocus"
+    fn GetFocus() -> u64 = "GetFocus"
+    fn GetParent(h: u64) -> u64 = "GetParent"
+    fn IsChild(p: u64, h: u64) -> u64 = "IsChild"
+    fn IsWindow(h: u64) -> u64 = "IsWindow"
+    fn IsIconic(h: u64) -> u64 = "IsIconic"
+    fn GetDlgItem(h: u64, id: u64) -> u64 = "GetDlgItem"
+    fn GetClassNameW(h: u64, p: u64, n: u64) -> u64 = "GetClassNameW"
+    fn GetKeyState(vk: u64) -> u64 = "GetKeyState"
+    fn SetCapture(h: u64) = "SetCapture"
+    fn ReleaseCapture() = "ReleaseCapture"
+    fn GetCursorPos(p: u64) = "GetCursorPos"
+    fn SetCursor(c: u64) = "SetCursor"
+    fn LoadCursorW(inst: u64, id: u64) -> u64 = "LoadCursorW"
+    fn LoadIconW(inst: u64, id: u64) -> u64 = "LoadIconW"
+    fn SetWindowLongPtrW(h: u64, i: u64, v: u64) = "SetWindowLongPtrW"
+    fn GetWindowLongPtrW(h: u64, i: u64) -> u64 = "GetWindowLongPtrW"
+    fn SetWindowTextW(h: u64, s: u64) = "SetWindowTextW"
+    fn GetWindowTextW(h: u64, p: u64, n: u64) = "GetWindowTextW"
+    fn GetWindowTextLengthW(h: u64) -> u64 = "GetWindowTextLengthW"
+    fn GetDpiForWindow(h: u64) -> u64 = "GetDpiForWindow"
+    fn SetTimer(h: u64, id: u64, ms: u64, f: u64) = "SetTimer"
+    fn KillTimer(h: u64, id: u64) = "KillTimer"
+    fn MessageBoxW(h: u64, text: u64, cap: u64, f: u64) -> u64 = "MessageBoxW"
+    fn CreatePopupMenu() -> u64 = "CreatePopupMenu"
+    fn AppendMenuW(m: u64, f: u64, id: u64, s: u64) = "AppendMenuW"
+    fn TrackPopupMenu(m: u64, f: u64, x: u64, y: u64, z: u64, h: u64, r: u64) -> u64 = "TrackPopupMenu"
+    fn DestroyMenu(m: u64) = "DestroyMenu"
+    fn SetForegroundWindow(h: u64) -> u64 = "SetForegroundWindow"
+    fn FindWindowExW(p: u64, a: u64, c: u64, t: u64) -> u64 = "FindWindowExW"
+    fn SetPropW(h: u64, n: u64, v: u64) = "SetPropW"
+    fn RemovePropW(h: u64, name: u64) -> u64 = "RemovePropW"
+    fn GetPropW(h: u64, n: u64) -> u64 = "GetPropW"
+    fn SendMessageTimeoutW(h: u64, m: u64, w: u64, l: u64, f: u64, t: u64, r: u64) -> u64 = "SendMessageTimeoutW"
+    fn GetAncestor(h: u64, f: u64) -> u64 = "GetAncestor"
+    fn FlashWindow(h: u64, on: u64) = "FlashWindow"
+    fn GetForegroundWindow() -> u64 = "GetForegroundWindow"
+    fn GetKeyNameTextW(l: u64, b: u64, n: u64) -> u64 = "GetKeyNameTextW"
+    fn MapVirtualKeyW(c: u64, t: u64) -> u64 = "MapVirtualKeyW"
+    fn OpenClipboard(h: u64) -> u64 = "OpenClipboard"
+    fn EmptyClipboard() = "EmptyClipboard"
+    fn SetClipboardData(f: u64, h: u64) -> u64 = "SetClipboardData"
+    fn CloseClipboard() = "CloseClipboard"
+    // gdi32
+    fn CreateSolidBrush(c: u64) -> u64 = "CreateSolidBrush"
+    fn CreatePen(s: u64, w: u64, c: u64) -> u64 = "CreatePen"
+    fn CreateFontW(h: u64, w: u64, e: u64, o: u64, wt: u64, i: u64, u: u64, s: u64, cs: u64, op: u64, cp: u64, q: u64, pf: u64, name: u64) -> u64 = "CreateFontW"
+    fn SelectObject(dc: u64, o: u64) -> u64 = "SelectObject"
+    fn DeleteObject(o: u64) = "DeleteObject"
+    fn SetTextColor(dc: u64, c: u64) = "SetTextColor"
+    fn SetBkColor(dc: u64, c: u64) = "SetBkColor"
+    fn SetBkMode(dc: u64, m: u64) = "SetBkMode"
+    fn RoundRect(dc: u64, l: u64, t: u64, r: u64, b: u64, w: u64, h: u64) = "RoundRect"
+    fn GetTextExtentPoint32W(dc: u64, s: u64, n: u64, size: u64) = "GetTextExtentPoint32W"
+    fn CreateCompatibleDC(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn DeleteDC(dc: u64) = "DeleteDC"
+    fn CreateCompatibleBitmap(dc: u64, w: u64, h: u64) -> u64 = "CreateCompatibleBitmap"
+    fn BitBlt(d: u64, x: u64, y: u64, w: u64, h: u64, s: u64, sx: u64, sy: u64, rop: u64) = "BitBlt"
+    fn SetDCBrushColor(dc: u64, c: u64) = "SetDCBrushColor"
+    fn GetStockObject(i: u64) -> u64 = "GetStockObject"
+    fn GetObjectW(o: u64, n: u64, p: u64) = "GetObjectW"
+    fn GdiAlphaBlend(d: u64, x: u64, y: u64, w: u64, h: u64, s: u64, sx: u64, sy: u64, sw: u64, sh: u64, f: u64) = "GdiAlphaBlend"
+    // kernel32
+    fn GetModuleHandleW(n: u64) -> u64 = "GetModuleHandleW"
+    fn LoadLibraryExW(n: u64, z: u64, f: u64) -> u64 = "LoadLibraryExW"
+    fn GetProcAddress(m: u64, n: u64) -> u64 = "GetProcAddress"
+    fn GetModuleFileNameW(m: u64, p: u64, n: u64) = "GetModuleFileNameW"
+    fn LocalAlloc(f: u64, n: u64) -> u64 = "LocalAlloc"
+    fn LocalFree(p: u64) = "LocalFree"
+    fn GlobalAlloc(f: u64, n: u64) -> u64 = "GlobalAlloc"
+    fn GlobalLock(h: u64) -> u64 = "GlobalLock"
+    fn GlobalUnlock(h: u64) = "GlobalUnlock"
+    fn GetLastError() -> u32 = "GetLastError"
+    fn FormatMessageW(f: u64, src: u64, id: u64, lang: u64, buf: u64, n: u64, args: u64) -> u64 = "FormatMessageW"
+    fn CreateActCtxW(p: u64) -> u64 = "CreateActCtxW"
+    fn ActivateActCtx(h: u64, cookie: u64) = "ActivateActCtx"
+    fn CreateThread(a: u64, s: u64, f: u64, p: u64, c: u64, i: u64) -> u64 = "CreateThread"
+    fn CloseHandle(h: u64) = "CloseHandle"
+    fn SetFileAttributesW(p: u64, a: u64) -> u64 = "SetFileAttributesW"
+    fn CreateSymbolicLinkW(a: u64, t: u64, f: u64) -> u64 = "CreateSymbolicLinkW"
+    fn CreateHardLinkW(a: u64, t: u64, s: u64) -> u64 = "CreateHardLinkW"
+    fn DeviceIoControl(f: u64, c: u64, i: u64, n: u64, o: u64, m: u64, g: u64, v: u64) -> u64 = "DeviceIoControl"
+    fn TzSpecificLocalTimeToSystemTime(z: u64, l: u64, u: u64) -> u64 = "TzSpecificLocalTimeToSystemTime"
+    fn SystemTimeToFileTime(s: u64, f: u64) -> u64 = "SystemTimeToFileTime"
+    fn GetUserDefaultUILanguage() -> u64 = "GetUserDefaultUILanguage"
+    fn GetLocalTime(s: u64) = "GetLocalTime"
+    fn GetExitCodeProcess(p: u64, c: u64) -> u64 = "GetExitCodeProcess"
+    fn MoveWindow(h: u64, x: u64, y: u64, w: u64, t: u64, r: u64) = "MoveWindow"
+    fn GetSystemMetrics(i: u64) -> u64 = "GetSystemMetrics"
+    fn SHChangeNotify(e: u64, f: u64, a: u64, b: u64) = "SHChangeNotify"
+    fn GetWindowThreadProcessId(w: u64, p: u64) -> u64 = "GetWindowThreadProcessId"
+    fn GetCurrentProcessId() -> u64 = "GetCurrentProcessId"
+    fn SHCreateThread(f: u64, d: u64, flags: u64, cb: u64) -> u64 = "SHCreateThread"
+    fn SHCreateThreadRef(n: u64, p: u64) -> u64 = "SHCreateThreadRef"
+    fn SHSetInstanceExplorer(p: u64) = "SHSetInstanceExplorer"
+    fn FlushFileBuffers(f: u64) -> u64 = "FlushFileBuffers"
+    fn GetFileInformationByHandle(f: u64, p: u64) -> u64 = "GetFileInformationByHandle"
+    fn GetCurrentThread() -> u64 = "GetCurrentThread"
+    fn SetThreadPriority(t: u64, p: u64) = "SetThreadPriority"
+    fn GetFileAttributesW(p: u64) -> u64 = "GetFileAttributesW"
+    fn GetFileAttributesExW(p: u64, l: u64, out: u64) -> u64 = "GetFileAttributesExW"
+    fn FindFirstFileExW(p: u64, i: u64, d: u64, s: u64, f: u64, a: u64) -> u64 = "FindFirstFileExW"
+    fn FindNextFileW(h: u64, d: u64) -> u64 = "FindNextFileW"
+    fn FindClose(h: u64) = "FindClose"
+    fn CreateFileW(p: u64, a: u64, s: u64, sec: u64, c: u64, f: u64, t: u64) -> u64 = "CreateFileW"
+    fn ReadFile(f: u64, b: u64, n: u64, got: u64, o: u64) -> u64 = "ReadFile"
+    fn WriteFile(f: u64, b: u64, n: u64, got: u64, o: u64) -> u64 = "WriteFile"
+    fn SetFileTime(f: u64, c: u64, a: u64, w: u64) -> u64 = "SetFileTime"
+    fn GetTickCount64() -> u64 = "GetTickCount64"
+    fn GetSystemTimeAsFileTime(p: u64) = "GetSystemTimeAsFileTime"
+    fn ReleaseMutex(h: u64) = "ReleaseMutex"
+    fn Sleep(ms: u64) = "Sleep"
+    fn MoveFileExW(a: u64, b: u64, f: u64) -> u64 = "MoveFileExW"
+    fn CopyFileExW(a: u64, b: u64, cb: u64, data: u64, cancel: u64, f: u64) -> u64 = "CopyFileExW"
+    fn DeleteFileW(p: u64) -> u64 = "DeleteFileW"
+    fn CreateDirectoryW(p: u64, s: u64) -> u64 = "CreateDirectoryW"
+    fn RemoveDirectoryW(p: u64) -> u64 = "RemoveDirectoryW"
+    fn WaitForSingleObject(h: u64, ms: u64) -> u64 = "WaitForSingleObject"
+    fn GetLogicalDrives() -> u64 = "GetLogicalDrives"
+    fn GetDriveTypeW(p: u64) -> u64 = "GetDriveTypeW"
+    fn GetVolumeInformationW(r: u64, n: u64, nn: u64, sn: u64, mx: u64, fl: u64, fs: u64, fsn: u64) -> u64 = "GetVolumeInformationW"
+    // bcrypt
+    fn BCryptOpenAlgorithmProvider(a: u64, id: u64, im: u64, f: u64) -> u64 = "BCryptOpenAlgorithmProvider"
+    fn BCryptCloseAlgorithmProvider(a: u64, f: u64) = "BCryptCloseAlgorithmProvider"
+    fn BCryptCreateHash(a: u64, h: u64, o: u64, on: u64, s: u64, sn: u64, f: u64) -> u64 = "BCryptCreateHash"
+    fn BCryptHashData(h: u64, p: u64, n: u64, f: u64) = "BCryptHashData"
+    fn BCryptFinishHash(h: u64, p: u64, n: u64, f: u64) -> u64 = "BCryptFinishHash"
+    fn BCryptDestroyHash(h: u64) = "BCryptDestroyHash"
+    fn GetDiskFreeSpaceExW(p: u64, a: u64, b: u64, c: u64) -> u64 = "GetDiskFreeSpaceExW"
+    fn CreateMutexW(a: u64, own: u64, n: u64) -> u64 = "CreateMutexW"
+    // advapi32
+    fn RegGetValueW(k: u64, sub: u64, name: u64, f: u64, t: u64, p: u64, n: u64) -> u64 = "RegGetValueW"
+    fn RegSetKeyValueW(k: u64, s: u64, n: u64, t: u64, d: u64, c: u64) -> u64 = "RegSetKeyValueW"
+    fn RegDeleteKeyValueW(k: u64, s: u64, n: u64) = "RegDeleteKeyValueW"
+    fn RegDeleteTreeW(k: u64, s: u64) = "RegDeleteTreeW"
+    // ole32, shell32, shlwapi
+    fn OleInitialize(p: u64) = "OleInitialize"
+    fn OleUninitialize() = "OleUninitialize"
+    fn PropVariantClear(p: u64) = "PropVariantClear"
+    fn PSGetPropertyKeyFromName(n: u64, k: u64) -> u64 = "PSGetPropertyKeyFromName"
+    fn PSFormatForDisplayAlloc(k: u64, v: u64, f: u64, out: u64) -> u64 = "PSFormatForDisplayAlloc"
+    fn InitPropVariantFromStringAsVector(s: u64, v: u64) -> u64 = "InitPropVariantFromStringAsVector"
+    fn SHGetPropertyStoreFromParsingName(p: u64, b: u64, f: u64, i: u64, o: u64) -> u64 = "SHGetPropertyStoreFromParsingName"
+    fn SHGetSetSettings(p: u64, m: u64, s: u64) = "SHGetSetSettings"
+    fn SHFormatDateTimeW(t: u64, f: u64, b: u64, n: u64) = "SHFormatDateTimeW"
+    fn PathMatchSpecW(n: u64, s: u64) -> u64 = "PathMatchSpecW"
+    fn StrFormatByteSizeW(n: u64, b: u64, c: u64) = "StrFormatByteSizeW"
+    fn SHCreateStreamOnFileEx(p: u64, m: u64, a: u64, c: u64, t: u64, out: u64) -> u64 = "SHCreateStreamOnFileEx"
+    fn CoCreateInstance(clsid: u64, outer: u64, ctx: u64, iid: u64, out: u64) -> u64 = "CoCreateInstance"
+    fn IIDFromString(s: u64, out: u64) -> u64 = "IIDFromString"
+    fn CoTaskMemFree(p: u64) = "CoTaskMemFree"
+    fn SHParseDisplayName(name: u64, bc: u64, out: u64, inattr: u64, outattr: u64) -> u64 = "SHParseDisplayName"
+    fn SHCreateItemFromIDList(p: u64, iid: u64, out: u64) -> u64 = "SHCreateItemFromIDList"
+    fn SHCreateItemFromParsingName(n: u64, bc: u64, iid: u64, out: u64) -> u64 = "SHCreateItemFromParsingName"
+    fn ILIsEqual(a: u64, b: u64) -> u64 = "ILIsEqual"
+    fn SHCreateShellItemArrayFromShellItem(i: u64, iid: u64, out: u64) -> u64 = "SHCreateShellItemArrayFromShellItem"
+    fn SHGetIDListFromObject(o: u64, out: u64) -> u64 = "SHGetIDListFromObject"
+    fn ILClone(p: u64) -> u64 = "ILClone"
+    fn ILRemoveLastID(p: u64) -> u64 = "ILRemoveLastID"
+    fn ILFindLastID(p: u64) -> u64 = "ILFindLastID"
+    fn ShellExecuteExW(p: u64) -> u64 = "ShellExecuteExW"
+    fn AssocQueryStringW(f: u64, s: u64, a: u64, e: u64, out: u64, n: u64) -> u64 = "AssocQueryStringW"
+    fn CallWindowProcW(p: u64, h: u64, m: u64, w: u64, l: u64) -> u64 = "CallWindowProcW"
+    fn GetClassLongPtrW(h: u64, i: u64) -> u64 = "GetClassLongPtrW"
+    // dwmapi, uxtheme
+    fn DwmSetWindowAttribute(h: u64, a: u64, p: u64, n: u64) = "DwmSetWindowAttribute"
+    fn SetWindowTheme(h: u64, a: u64, b: u64) = "SetWindowTheme"
+    // Addresses of our own C-callable functions.
+    @c_symbol("bfe_wndproc") fn wndproc_ptr() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    @c_symbol("bfe_qi") fn qi_ptr() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("bfe_one") fn one_ptr() -> std.ffi.CFn<fn() -> u64>
+    @c_symbol("bfe_ok") fn ok_ptr() -> std.ffi.CFn<fn() -> u64>
+    @c_symbol("bfe_notimpl") fn notimpl_ptr() -> std.ffi.CFn<fn() -> u64>
+    @c_symbol("bfe_nav_done") fn nav_done_ptr() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("bfe_nav_failed") fn nav_failed_ptr() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("bfe_undo_thread") fn undo_thread_ptr() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bfe_copy_thread") fn copy_thread_ptr() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bfe_thumb_thread") fn thumb_thread_ptr() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bfe_listproc") fn listproc_ptr() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    @c_symbol("bfe_setupproc") fn setupproc_ptr() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    @c_symbol("bfe_prefsproc") fn prefsproc_ptr() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    @c_symbol("bfe_worker") fn worker_ptr() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bfe_toolproc") fn toolproc_ptr() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+    @c_symbol("bfe_copy_progress") fn copy_progress_ptr() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("bfe_tree_click") fn tree_click_ptr() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
+}
+
+/// Calls through a function pointer: COM vtable slots and `GetProcAddress` results.
+pub extern service Fp {
+    @indirect fn f0(fp: u64) -> u64
+    @indirect fn f1(fp: u64, a: u64) -> u64
+    @indirect fn f2(fp: u64, a: u64, b: u64) -> u64
+    @indirect fn f3(fp: u64, a: u64, b: u64, c: u64) -> u64
+    @indirect fn f4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64
+    @indirect fn f5(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64
+    @indirect fn f6(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64
+}
+
+pub layer Native = { Os, Fp }

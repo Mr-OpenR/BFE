@@ -1,0 +1,234 @@
+/// Windows integration that outlives a window: registry entries, running windows and file dialogs.
+/// Everything written is under the current user's own keys and is removed when turned off.
+namespace bfe
+
+const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+/// Folder kinds whose menus get "Open in BFE", with the argument each passes.
+const VERB_KEYS: [(str, str); 3] = [
+    ("Software\\Classes\\Directory\\shell", "%1"),
+    ("Software\\Classes\\Drive\\shell", "%1"),
+    ("Software\\Classes\\Directory\\Background\\shell", "%V"),
+]
+
+pub fn exe_path() -> str needs { Native, std.Unsafe } {
+    let p = zalloc(65_536)
+    defer free(p)
+    Os.GetModuleFileNameW(0, p, 32_767)
+    text_at(p)
+}
+
+pub fn reg_text(key: str, name: str) -> str needs { Native, std.Unsafe } {
+    let k = wide(key)
+    defer free(k)
+    let v = wide(name)
+    defer free(v)
+    let out = zalloc(4096)
+    defer free(out)
+    let n = zalloc(4)
+    defer free(n)
+    put32(n, 0, 4094)
+    if lo(Os.RegGetValueW(HKCU, k, v, 2, 0, out, n)) != 0 { "" } else { text_at(out) }
+}
+pub fn reg_put(key: str, name: str, value: str) -> bool needs { Native, std.Unsafe } {
+    let k = wide(key)
+    defer free(k)
+    let v = wide(name)
+    defer free(v)
+    let d = wide(value)
+    defer free(d)
+    let n: u64 = 2
+    while get16(d, n - 2) != 0 { n += 2 }
+    lo(Os.RegSetKeyValueW(HKCU, k, v, 1, d, n)) == 0
+}
+pub fn reg_number(key: str, name: str, value: u64) -> bool needs { Native, std.Unsafe } {
+    let k = wide(key)
+    defer free(k)
+    let v = wide(name)
+    defer free(v)
+    let d = zalloc(4)
+    defer free(d)
+    put32(d, 0, lo(value))
+    lo(Os.RegSetKeyValueW(HKCU, k, v, 4, d, 4)) == 0
+}
+pub fn reg_drop(key: str, name: str) needs { Native, std.Unsafe } {
+    let k = wide(key)
+    defer free(k)
+    let v = wide(name)
+    defer free(v)
+    Os.RegDeleteKeyValueW(HKCU, k, v)
+}
+pub fn reg_drop_tree(key: str) needs { Native, std.Unsafe } {
+    let k = wide(key)
+    defer free(k)
+    Os.RegDeleteTreeW(HKCU, k)
+}
+
+pub fn starts_at_sign_in() -> bool needs { Native, std.Unsafe } { reg_text(RUN_KEY, "BFE") == "\"${exe_path()}\"" }
+pub fn start_at_sign_in(on: bool) -> bool needs { Native, std.Unsafe } {
+    if on { return reg_put(RUN_KEY, "BFE", "\"${exe_path()}\"") }
+    reg_drop(RUN_KEY, "BFE")
+    true
+}
+
+pub fn in_menus() -> bool needs { Native, std.Unsafe } { reg_text("${VERB_KEYS[0].0}\\BFE\\command", "").starts_with("\"${exe_path()}\"") }
+pub fn add_to_menus(on: bool) -> bool needs { Native, std.Unsafe } {
+    let ok = true
+    for k in VERB_KEYS {
+        if !on {
+            reg_drop_tree("${k.0}\\BFE")
+            continue
+        }
+        ok = reg_put("${k.0}\\BFE", "", "Open in BFE") && ok
+        ok = reg_put("${k.0}\\BFE", "Icon", exe_path()) && ok
+        ok = reg_put("${k.0}\\BFE\\command", "", "\"${exe_path()}\" \"${k.1}\"") && ok
+    }
+    if !on { let _ = open_by_default(false) }
+    ok
+}
+
+pub fn opens_by_default() -> bool needs { Native, std.Unsafe } { reg_text(VERB_KEYS[0].0, "") == "BFE" }
+/// Makes "Open in BFE" the default action for folders and drives, remembering what it replaced.
+/// Windows Explorer itself is untouched and stays the shell.
+pub fn open_by_default(on: bool) -> bool needs { Native, std.Unsafe } {
+    let ok = !on || add_to_menus(true)
+    for i in 0..2 {
+        let key = VERB_KEYS[i].0.clone()
+        let now = reg_text(key, "")
+        if on && now != "BFE" {
+            ok = reg_put(key, "BFE.Previous", now) && ok
+            ok = reg_put(key, "", "BFE") && ok
+        }
+        if !on && now == "BFE" {
+            let before = reg_text(key, "BFE.Previous")
+            if before.len() > 0 { let _ = reg_put(key, "", before) } else { reg_drop(key, "") }
+        }
+        if !on { reg_drop(key, "BFE.Previous") }
+    }
+    ok
+}
+
+/// Windows' own folder options, shared with Windows Explorer: (mask, byte offset, bit).
+pub fn shell_option(name: str) -> (u64, u64, u64) {
+    if name == "hidden" { return (1, 0, 0) }
+    if name == "extensions" { return (2, 0, 1) }
+    if name == "system" { return (0x4_0000, 0, 15) }
+    if name == "no_confirm" { return (0x8000, 0, 2) }
+    if name == "checks" { return (0x80_0000, 28, 3) }
+    if name == "icons_only" { return (0x100_0000, 28, 4) }
+    (0x2000, 0, 11)
+}
+pub fn shell_flag(name: str) -> bool needs { Native, std.Unsafe } {
+    let (mask, off, bit) = shell_option(name)
+    let s = zalloc(64)
+    defer free(s)
+    Os.SHGetSetSettings(s, mask, 0)
+    ((get32(s, off) >> bit) & 1) != 0
+}
+pub fn set_shell_flag(name: str, on: bool) needs { Native, std.Unsafe } {
+    let (mask, off, bit) = shell_option(name)
+    let s = zalloc(64)
+    defer free(s)
+    Os.SHGetSetSettings(s, mask, 0)
+    let rest = get32(s, off) & (0xFFFF_FFFF ^ (1 << bit))
+    put32(s, off, if on { rest | (1 << bit) } else { rest })
+    Os.SHGetSetSettings(s, mask, 1)
+}
+
+/// FNV-1a. Tells windows of different BFE installations apart; not for security.
+@overflow(wrap)
+pub fn mark_of(s: str) -> u64 {
+    let v: u64 = 0xCBF2_9CE4_8422_2325
+    for i in 0..s.len() { v = (v ^ s.byte(i).to_u64()) * 0x100_0000_01B3 }
+    v | 1
+}
+
+/// Every BFE main window using the same settings folder.
+pub fn sibling_windows() -> Vec<u64> needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } { windows_using(data_dir()) }
+pub fn windows_using(dir: str) -> Vec<u64> needs { Native, std.Unsafe } {
+    let mark = mark_of(std.text.ascii_lower_str(dir))
+    let cls = wide("BfeMain")
+    defer free(cls)
+    let prop = wide("BfeData")
+    defer free(prop)
+    let out: Vec<u64> = []
+    let w: u64 = 0
+    loop {
+        w = Os.FindWindowExW(0, w, cls, 0)
+        if w == 0 { break }
+        if Os.GetPropW(w, prop) == mark { out.push(w) }
+    }
+    out
+}
+/// This process's top-level windows of one class.
+pub fn own_windows(class: str) -> Vec<u64> needs { Native, std.Unsafe } {
+    let cls = wide(class)
+    defer free(cls)
+    let pid = zalloc(4)
+    defer free(pid)
+    let me = lo(Os.GetCurrentProcessId())
+    let out: Vec<u64> = []
+    let w: u64 = 0
+    loop {
+        w = Os.FindWindowExW(0, w, cls, 0)
+        if w == 0 { break }
+        let _ = Os.GetWindowThreadProcessId(w, pid)
+        if get32(pid, 0) == me { out.push(w) }
+    }
+    out
+}
+pub fn mark_window(h: u64) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let prop = wide("BfeData")
+    defer free(prop)
+    Os.SetPropW(h, prop, mark_of(std.text.ascii_lower_str(data_dir())))
+}
+
+/// A window that is closing must not be handed the folder of the next start.
+pub fn unmark_window(h: u64) needs { Native, std.Unsafe } {
+    let prop = wide("BfeData")
+    defer free(prop)
+    let _ = Os.RemovePropW(h, prop)
+}
+
+/// Passes a folder to a running window: true when it took it.
+pub fn hand_over(w: u64, target: str) -> bool needs { Native, std.Unsafe } {
+    let t = wide(target)
+    defer free(t)
+    let n: u64 = 2
+    while get16(t, n - 2) != 0 { n += 2 }
+    let c = zalloc(24)
+    defer free(c)
+    put64(c, 0, 0x4246_4531)
+    put32(c, 8, n)
+    put64(c, 16, t)
+    let _ = Os.SetForegroundWindow(w)
+    let r = zalloc(8)
+    defer free(r)
+    // Give up on a window that does not answer, and open a new one instead.
+    let sent = Os.SendMessageTimeoutW(w, 0x4A, 0, c, 2, 5000, r)
+    sent != 0 && get64(r, 0) == 1
+}
+/// The folder ("" for none) in a WM_COPYDATA from another BFE; `None` when it is not one.
+pub fn handed(c: u64) -> Option<str> needs { Native, std.Unsafe } {
+    let n = get32(c, 8)
+    if get64(c, 0) != 0x4246_4531 || n < 2 || n > 65_536 || n % 2 != 0 || get16(get64(c, 16), n - 2) != 0 { return .None }
+    .Some(text_at(get64(c, 16)))
+}
+
+/// Windows' own open or save dialog for one JSON file; empty when cancelled.
+pub fn pick_file(owner: u64, saving: bool) -> str needs { Native, std.Unsafe } {
+    let d = if saving { create("{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}", "{84BCCD23-5FDE-4CDB-AEA4-AF64B83D78AB}") } else { create("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}", "{D57C7288-D4AD-4768-BE02-9D969532D960}") }
+    defer release(d)
+    if d == 0 { return "" }
+    let name = wide("bfe-settings.json")
+    defer free(name)
+    let ext = wide("json")
+    defer free(ext)
+    com2(d, 9, if saving { 0x42 } else { 0x1040 })
+    com2(d, 15, name)
+    com2(d, 22, ext)
+    if !hr_ok(com2(d, 3, owner)) { return "" }
+    let item = com_out(d, 20)
+    defer release(item)
+    item_name(item, NAME_FILESYSTEM)
+}

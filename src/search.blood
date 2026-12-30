@@ -1,0 +1,192 @@
+/// Search through Windows Search. The shell answers from its index where there is one and walks
+/// the folder where there is not, and shows results in the normal file view.
+namespace bfe
+
+pub fn focus_search(h: u64) needs { Native } {
+    let e = ui(h).search
+    Os.SetFocus(e)
+    let _ = Os.SendMessageW(e, 0xB1, 0, std.u64.MAX)
+}
+
+/// Percent-encodes everything but letters and digits for a `search-ms:` address.
+pub fn encode_query(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The address of a search for `query` under `folder`, or everywhere when `folder` is empty.
+pub fn search_address(query: str, folder: str) -> str {
+    let q = encode_query(query)
+    if folder.len() == 0 { return "search-ms:query=$q" }
+    "search-ms:query=$q&crumb=location:${encode_query(folder)}"
+}
+
+/// The query and folder in an address from `search_address`.
+pub fn search_parts(address: str) -> Option<(str, str)> {
+    if !address.starts_with("search-ms:query=") { return .None }
+    let (query, folder) = ("", "")
+    for part in address[10..address.len()].clone().split("&") {
+        if part.starts_with("query=") { query = decode_query(part[6..part.len()].clone()) }
+        if part.starts_with("crumb=location:") { folder = decode_query(part[15..part.len()].clone()) }
+    }
+    if query.len() == 0 { .None } else { .Some((query, folder)) }
+}
+priv fn decode_query(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let hi = if s.byte(i) == '%' && i + 2 < s.len() { nibble(s.byte(i + 1)) } else { 255 }
+        if hi < 16 && nibble(s.byte(i + 2)) < 16 {
+            out.push_byte((hi * 16 + nibble(s.byte(i + 2))).to_u8())
+            i += 3
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+priv fn nibble(b: u8) -> u64 {
+    let c = b.to_u64()
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { 255 }
+}
+
+const IID_SEARCH_FACTORY: str = "{A0FFBC28-5482-4366-BE27-3E81E78E06C2}"
+const CLSID_SEARCH_FACTORY: str = "{14010E02-BBBD-41F0-88E3-EDA371216584}"
+const IID_PARSER_MANAGER: str = "{A879E3C4-AF77-44FB-8F37-EBD1487CF920}"
+const CLSID_PARSER_MANAGER: str = "{5088B39A-29B4-4D9D-8245-4EE289222F66}"
+const IID_PARSER: str = "{2EBDEE67-3505-43F8-9946-EA44ABC8E5B0}"
+/// FOLDERTYPEID_GenericSearchResults
+const SEARCH_RESULTS: str = "{7FDE1A1E-8B31-49A5-93B8-6BE14CFA4943}"
+
+/// Turns query text (`size:>1MB report*`) into an `ICondition`, or 0. The parser is the one
+/// Windows Explorer uses, so filters, wildcards and AND, OR and NOT mean the same here.
+priv fn parse_query(query: str) -> u64 needs { Native, std.Unsafe } {
+    let manager = create(CLSID_PARSER_MANAGER, IID_PARSER_MANAGER)
+    if manager == 0 { return 0 }
+    defer release(manager)
+    let catalog = wide("SystemIndex")
+    defer free(catalog)
+    let iid = guid(IID_PARSER)
+    defer free(iid)
+    let out = zalloc(8)
+    defer free(out)
+    if !hr_ok(com5(manager, 3, catalog, Os.GetUserDefaultUILanguage() & 0xFFFF, iid, out)) { return 0 }
+    let parser = get64(out, 0)
+    defer release(parser)
+    com4(manager, 4, 0, 1, parser)
+    let text = wide(query)
+    defer free(text)
+    put64(out, 0, 0)
+    if !hr_ok(com4(parser, 3, text, 0, out)) { return 0 }
+    let solution = get64(out, 0)
+    defer release(solution)
+    put64(out, 0, 0)
+    if !hr_ok(com3(solution, 7, out, 0)) { return 0 }
+    let raw = get64(out, 0)
+    let now = zalloc(16)
+    defer free(now)
+    Os.GetLocalTime(now)
+    put64(out, 0, 0)
+    // Resolving turns words such as "yesterday" into dates.
+    if raw == 0 || !hr_ok(com5(solution, 6, raw, 0x10, now, out)) { return raw }
+    release(raw)
+    get64(out, 0)
+}
+
+/// The ID list of a search folder for `query` in `folder` (all of This PC when empty), or 0.
+priv fn search_pidl(query: str, folder: str) -> u64 needs { Native, std.Unsafe } {
+    let root = parse_pidl(if folder.len() > 0 { folder } else { "shell:MyComputerFolder" })
+    defer Os.CoTaskMemFree(root)
+    let item = item_from_pidl(root)
+    if item == 0 { return 0 }
+    defer release(item)
+    let condition = parse_query(query)
+    if condition == 0 { return 0 }
+    defer release(condition)
+    let factory = create(CLSID_SEARCH_FACTORY, IID_SEARCH_FACTORY)
+    if factory == 0 { return 0 }
+    defer release(factory)
+    let iid = guid(IID_ITEM_ARRAY)
+    defer free(iid)
+    let out = zalloc(8)
+    defer free(out)
+    if !hr_ok(Os.SHCreateShellItemArrayFromShellItem(item, iid, out)) { return 0 }
+    let scope = get64(out, 0)
+    defer release(scope)
+    let name = wide("Search: $query")
+    defer free(name)
+    let kind = guid(SEARCH_RESULTS)
+    defer free(kind)
+    com2(factory, 3, name)
+    com2(factory, 4, kind)
+    if !hr_ok(com2(factory, 11, scope)) || !hr_ok(com2(factory, 12, condition)) { return 0 }
+    com_out(factory, 14)
+}
+
+/// The ID list for anything BFE can show: a path, a shell name or a search address.
+pub fn find_pidl(h: u64, target: str) -> u64 needs { Native, std.Unsafe } {
+    let Option.Some((query, folder)) = search_parts(target) else { return parse_pidl(target) }
+    let pidl = search_pidl(query, folder)
+    if pidl != 0 {
+        let copy = Os.ILClone(pidl)
+        std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.searches.push(Search { pidl: copy, address: target.clone() }) }
+    }
+    pidl
+}
+/// The address behind a search folder made by `find_pidl`, or "".
+pub fn address_of(h: u64, pidl: u64) -> str needs { Native } {
+    let known = std.hot.with_box<App, Vec<Search>>(app_box(h)) { a => a.searches.clone() }
+    for s in known { if (lo(Os.ILIsEqual(s.pidl, pidl)) & 0xFF) != 0 { return s.address.clone() } }
+    ""
+}
+
+/// Moves `query` to the front of the history, which keeps the latest 20.
+pub fn remember(mut list: Vec<str>, query: str) {
+    list.retain({ s => s != query })
+    list.push(query.clone())
+    if list.len() > 20 { list = list[(list.len() - 20)..list.len()].to_vec() }
+}
+
+pub fn search_enter(h: u64) needs { Native, std.Unsafe } {
+    let q = window_text(ui(h).search).trim()
+    if q.len() == 0 { return search_clear(h) }
+    let here = current_path(h)
+    let folder = std.hot.with_box_mut<App, str>(app_box(h)) { mut a =>
+        if a.set.keep_searches { remember(mut a.set.recent_searches, q) }
+        // Searching again from a results page keeps the folder first searched.
+        if a.set.search_everywhere { "" } else if search_parts(here) is .Some(s) { s.1.clone() } else { here.clone() }
+    }
+    let _ = Os.PostMessageW(h, WM_KEEP, 0, 0)
+    go_to(h, search_address(q, folder))
+    focus_view(h)
+}
+
+/// Offers the recent searches under the search box, newest first.
+pub fn recent_searches(h: u64) needs { Native, std.Unsafe } {
+    let list = settings(h).recent_searches.clone()
+    let entries: Vec<(u64, str)> = []
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        entries.push((i + 1, list[i].replace("&", "&&")))
+    }
+    if entries.len() == 0 { return say(h, "No recent searches") }
+    let id = popup(h, ui(h).search, entries)
+    if id == 0 { return }
+    set_text(ui(h).search, list[id - 1])
+    search_enter(h)
+}
+
+pub fn search_clear(h: u64) needs { Native, std.Unsafe } { set_text(ui(h).search, "") }

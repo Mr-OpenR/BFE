@@ -1,0 +1,194 @@
+/// Every action BFE offers, once: buttons, menus and shortcuts all read this table.
+namespace bfe
+
+pub const C_BACK: u64 = 1
+pub const C_FORWARD: u64 = 2
+pub const C_UP: u64 = 3
+pub const C_REFRESH: u64 = 4
+pub const C_HOME: u64 = 5
+pub const C_NEW_TAB: u64 = 6
+pub const C_CLOSE_TAB: u64 = 7
+pub const C_DUP_TAB: u64 = 8
+pub const C_NEXT_TAB: u64 = 9
+pub const C_PREV_TAB: u64 = 10
+pub const C_ADDRESS: u64 = 11
+pub const C_SEARCH: u64 = 12
+pub const C_NEW_FOLDER: u64 = 13
+pub const C_NEW_FILE: u64 = 14
+pub const C_CUT: u64 = 15
+pub const C_COPY: u64 = 16
+pub const C_PASTE: u64 = 17
+pub const C_RENAME: u64 = 18
+pub const C_DELETE: u64 = 19
+pub const C_PURGE: u64 = 20
+pub const C_PROPS: u64 = 21
+pub const C_UNDO: u64 = 22
+pub const C_REDO: u64 = 23
+pub const C_SELECT_ALL: u64 = 24
+pub const C_INVERT: u64 = 25
+pub const C_DUPLICATE: u64 = 26
+pub const C_COPY_PATH: u64 = 27
+pub const C_TREE: u64 = 28
+pub const C_PREVIEW: u64 = 29
+pub const C_BOOKMARK: u64 = 30
+pub const C_TERMINAL: u64 = 31
+pub const C_EXPLORER: u64 = 32
+pub const C_REOPEN_TAB: u64 = 33
+pub const C_HIDDEN: u64 = 34
+pub const C_LOCATION: u64 = 35
+pub const C_M_TOOLS: u64 = 44
+pub const C_PREFS: u64 = 36
+pub const C_NEW_WINDOW: u64 = 37
+pub const C_TAB_LEFT: u64 = 38
+pub const C_TAB_RIGHT: u64 = 39
+pub const C_HISTORY: u64 = 45
+pub const C_M_NEW: u64 = 40
+pub const C_M_VIEW: u64 = 41
+pub const C_M_MORE: u64 = 42
+pub const C_M_MARKS: u64 = 43
+/// First of the eight view modes, in menu order.
+pub const C_VIEW: u64 = 60
+pub const C_THEME: u64 = 70
+/// First of the tool windows; the offset is the tool's kind.
+pub const C_TOOL: u64 = 80
+/// Ranges whose offset is an index: tabs, their close buttons, breadcrumbs and bookmarks.
+pub const C_TAB: u64 = 1000
+pub const C_TAB_CLOSE: u64 = 2000
+pub const C_CRUMB: u64 = 3000
+pub const C_MARK: u64 = 4000
+pub const C_VISIT: u64 = 5000
+
+pub const CTRL: u64 = 0x100
+pub const SHIFT: u64 = 0x200
+pub const ALT: u64 = 0x400
+
+pub struct Command { id: u64, name: str, glyph: u64 = 0, key: u64 = 0, key_name: str = "" }
+
+const COMMANDS: [Command; 61] = [
+    Command { id: C_BACK, name: "Back", glyph: 0xE72B, key: ALT + 0x25, key_name: "Alt+Left" },
+    Command { id: C_FORWARD, name: "Forward", glyph: 0xE72A, key: ALT + 0x27, key_name: "Alt+Right" },
+    Command { id: C_UP, name: "Up one level", glyph: 0xE74A, key: ALT + 0x26, key_name: "Alt+Up" },
+    Command { id: C_REFRESH, name: "Refresh", glyph: 0xE72C, key: 0x74, key_name: "F5" },
+    Command { id: C_HOME, name: "Home", glyph: 0xE80F, key: ALT + 0x24, key_name: "Alt+Home" },
+    Command { id: C_NEW_TAB, name: "New tab", glyph: 0xE710, key: CTRL + 0x54, key_name: "Ctrl+T" },
+    Command { id: C_CLOSE_TAB, name: "Close tab", glyph: 0xE711, key: CTRL + 0x57, key_name: "Ctrl+W" },
+    Command { id: C_DUP_TAB, name: "Duplicate tab", key: CTRL + SHIFT + 0x4B, key_name: "Ctrl+Shift+K" },
+    Command { id: C_REOPEN_TAB, name: "Reopen closed tab", key: CTRL + SHIFT + 0x54, key_name: "Ctrl+Shift+T" },
+    Command { id: C_NEXT_TAB, name: "Next tab", key: CTRL + 0x09, key_name: "Ctrl+Tab" },
+    Command { id: C_PREV_TAB, name: "Previous tab", key: CTRL + SHIFT + 0x09, key_name: "Ctrl+Shift+Tab" },
+    Command { id: C_ADDRESS, name: "Edit address", glyph: 0xE70F, key: CTRL + 0x4C, key_name: "Ctrl+L" },
+    Command { id: C_SEARCH, name: "Search", glyph: 0xE721, key: CTRL + 0x46, key_name: "Ctrl+F" },
+    Command { id: C_NEW_FOLDER, name: "New folder", glyph: 0xE8F4, key: CTRL + SHIFT + 0x4E, key_name: "Ctrl+Shift+N" },
+    Command { id: C_NEW_FILE, name: "New text file", glyph: 0xE8A5 },
+    Command { id: C_CUT, name: "Cut", glyph: 0xE8C6, key_name: "Ctrl+X" },
+    Command { id: C_COPY, name: "Copy", glyph: 0xE8C8, key_name: "Ctrl+C" },
+    Command { id: C_PASTE, name: "Paste", glyph: 0xE77F, key_name: "Ctrl+V" },
+    Command { id: C_RENAME, name: "Rename", glyph: 0xE8AC, key_name: "F2" },
+    Command { id: C_DELETE, name: "Delete", glyph: 0xE74D, key_name: "Delete" },
+    Command { id: C_PURGE, name: "Delete permanently", key_name: "Shift+Delete" },
+    Command { id: C_PROPS, name: "Properties", glyph: 0xE946, key_name: "Alt+Enter" },
+    Command { id: C_UNDO, name: "Undo", glyph: 0xE7A7, key_name: "Ctrl+Z" },
+    Command { id: C_REDO, name: "Redo", glyph: 0xE7A6, key_name: "Ctrl+Y" },
+    Command { id: C_SELECT_ALL, name: "Select all", key_name: "Ctrl+A" },
+    Command { id: C_INVERT, name: "Invert selection", key: CTRL + SHIFT + 0x49, key_name: "Ctrl+Shift+I" },
+    Command { id: C_DUPLICATE, name: "Duplicate", key: CTRL + 0x44, key_name: "Ctrl+D" },
+    Command { id: C_COPY_PATH, name: "Copy as path", key: CTRL + SHIFT + 0x43, key_name: "Ctrl+Shift+C" },
+    Command { id: C_TREE, name: "Navigation pane", glyph: 0xE8A0, key: CTRL + SHIFT + 0x45, key_name: "Ctrl+Shift+E" },
+    Command { id: C_PREVIEW, name: "Preview pane", glyph: 0xE8FF, key: ALT + 0x50, key_name: "Alt+P" },
+    Command { id: C_BOOKMARK, name: "Bookmark this folder", glyph: 0xE734, key: CTRL + 0x42, key_name: "Ctrl+B" },
+    Command { id: C_TERMINAL, name: "Open terminal here", glyph: 0xE756 },
+    Command { id: C_EXPLORER, name: "Open in Windows Explorer", glyph: 0xEC50 },
+    Command { id: C_HIDDEN, name: "Hidden items", key: CTRL + 0x48, key_name: "Ctrl+H" },
+    Command { id: C_M_NEW, name: "New", glyph: 0xE710 },
+    Command { id: C_M_VIEW, name: "View", glyph: 0xE8FD },
+    Command { id: C_M_MORE, name: "More", glyph: 0xE712 },
+    Command { id: C_M_MARKS, name: "Bookmarks", glyph: 0xE728 },
+    Command { id: C_PREFS, name: "Settings", glyph: 0xE713, key: CTRL + 0xBC, key_name: "Ctrl+," },
+    Command { id: C_NEW_WINDOW, name: "New window", glyph: 0xE78B, key: CTRL + 0x4E, key_name: "Ctrl+N" },
+    Command { id: C_TAB_LEFT, name: "Move tab left", key: CTRL + SHIFT + 0x21, key_name: "Ctrl+Shift+PgUp" },
+    Command { id: C_TAB_RIGHT, name: "Move tab right", key: CTRL + SHIFT + 0x22, key_name: "Ctrl+Shift+PgDn" },
+    Command { id: C_HISTORY, name: "Recent locations", glyph: 0xE81C },
+    Command { id: C_TOOL + K_TAGS, name: "Tags" },
+    Command { id: C_TOOL + K_LINK, name: "Create links" },
+    Command { id: C_TOOL + K_ATTRS, name: "Change dates and attributes" },
+    Command { id: C_LOCATION, name: "Open file location" },
+    Command { id: C_M_TOOLS, name: "Tools", glyph: 0xEC7A },
+    Command { id: C_TOOL + K_HASH, name: "File hashes" },
+    Command { id: C_TOOL + K_DUPES, name: "Find duplicate files" },
+    Command { id: C_TOOL + K_SIZES, name: "Folder sizes" },
+    Command { id: C_TOOL + K_FIND, name: "Find with a regular expression", key: CTRL + SHIFT + 0x46, key_name: "Ctrl+Shift+F" },
+    Command { id: C_TOOL + K_COMPARE, name: "Compare files or folders" },
+    Command { id: C_TOOL + K_RENAME, name: "Batch rename", key: CTRL + 0x71, key_name: "Ctrl+F2" },
+    Command { id: C_TOOL + K_PACK, name: "Create archive" },
+    Command { id: C_TOOL + K_UNPACK, name: "Extract archive" },
+    Command { id: C_TOOL + K_COPY, name: "Copy to folder" },
+    Command { id: C_TOOL + K_MOVE, name: "Move to folder" },
+    Command { id: C_TOOL + K_DRIVES, name: "Drives" },
+    Command { id: C_TOOL + K_LOG, name: "Activity history" },
+    Command { id: C_THEME, name: "Switch theme", glyph: 0xE793 },
+]
+
+/// A view mode: its `FOLDERVIEWMODE` and icon size (0 keeps the mode's own size).
+pub struct ViewMode { name: str, mode: u64, size: u64 }
+const VIEWS: [ViewMode; 8] = [
+    ViewMode { name: "Extra large icons", mode: 1, size: 256 },
+    ViewMode { name: "Large icons", mode: 1, size: 96 },
+    ViewMode { name: "Medium icons", mode: 1, size: 48 },
+    ViewMode { name: "Small icons", mode: 2, size: 16 },
+    ViewMode { name: "List", mode: 3, size: 16 },
+    ViewMode { name: "Details", mode: 4, size: 16 },
+    ViewMode { name: "Tiles", mode: 6, size: 48 },
+    ViewMode { name: "Content", mode: 8, size: 32 },
+]
+
+pub fn command(id: u64) -> Command {
+    for c in COMMANDS { if c.id == id { return c.clone() } }
+    Command { id: id, name: "" }
+}
+
+/// The chord for a command: the user's own, else the built-in one, else 0.
+pub fn key_of(h: u64, id: u64) -> u64 needs { Native } {
+    let own = std.hot.with_box<App, u64>(app_box(h)) { a =>
+        let found = std.u64.MAX
+        for k in a.set.keys { if k.id == id { found = k.key } }
+        found
+    }
+    if own == std.u64.MAX { command(id).key } else { own }
+}
+
+/// The command bound to a key chord, or 0.
+pub fn command_for_key(h: u64, chord: u64) -> u64 needs { Native } {
+    let own = std.hot.with_box<App, u64>(app_box(h)) { a =>
+        let found: u64 = 0
+        for k in a.set.keys { if k.key == chord { found = k.id } }
+        found
+    }
+    if own != 0 { return own }
+    for c in COMMANDS { if c.key != 0 && c.key == chord && key_of(h, c.id) == chord { return c.id } }
+    0
+}
+
+/// A chord in words, such as "Ctrl+Shift+N", with key names from the keyboard layout.
+pub fn key_name(chord: u64) -> str needs { Native, std.Unsafe } {
+    let vk = chord & 0xFF
+    let s = ""
+    if (chord & CTRL) != 0 { s.push("Ctrl+") }
+    if (chord & ALT) != 0 { s.push("Alt+") }
+    if (chord & SHIFT) != 0 { s.push("Shift+") }
+    let buf = zalloc(128)
+    defer free(buf)
+    let scan = lo(Os.MapVirtualKeyW(vk, 0)) | (if vk >= 0x21 && vk <= 0x2E { 0x100 } else { 0 })
+    let _ = Os.GetKeyNameTextW(scan << 16, buf, 63)
+    s.push(text_at(buf))
+    s
+}
+/// What a menu shows beside a command.
+pub fn shortcut_text(h: u64, id: u64) -> str needs { Native, std.Unsafe } {
+    let k = key_of(h, id)
+    if k != 0 { return key_name(k) }
+    let c = command(id)
+    // Keys the shell's own file list handles have a name but no chord of ours.
+    if c.key == 0 { c.key_name.clone() } else { "" }
+}
+
+pub fn default_toolbar() -> Vec<u64> { [C_M_NEW, C_CUT, C_COPY, C_PASTE, C_RENAME, C_DELETE, C_PROPS, C_M_VIEW, C_M_TOOLS, C_M_MARKS, C_M_MORE, C_TREE, C_PREVIEW, C_PREFS] }

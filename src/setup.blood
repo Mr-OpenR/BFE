@@ -1,0 +1,339 @@
+/// Installing and removing BFE for one user, without administrator rights. The setup program is
+/// BFE.exe under another name: it copies itself, then starts the copy to register itself. The
+/// build adds the licence texts to the end of the file as `text, 8-digit length, MAGIC`.
+namespace bfe
+
+pub const VERSION: str = "0.1.0"
+const MAGIC: str = "BFELICN1"
+const UNINSTALL_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\BFE"
+const OPTIONS: [(str, str); 4] = [
+    ("desktop", "Add a desktop shortcut"),
+    ("menus", "Add \"Open in BFE\" to folder menus"),
+    ("startup", "Start BFE when I sign in"),
+    ("default", "Open folders in BFE by default (can be turned off in Settings)"),
+]
+const ID_OPTION: u64 = 100
+const ID_LAUNCH: u64 = 110
+
+/// Handles the installer's command lines; `None` starts BFE normally.
+pub fn setup_command() -> Option<u8> needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let silent = args.contains("--silent")
+    if args.contains("--finish") { return .Some(finish_setup(args)) }
+    if args.contains("--uninstall") { return .Some(uninstall(silent, args.contains("--remove-settings"))) }
+    let named = std.text.ascii_lower_str(base_name(exe_path())).contains("setup")
+    if !named && !args.contains("--install") { return .None }
+    Os.OleInitialize(0)
+    if silent {
+        let problem = install(chosen_options(args))
+        return .Some(if problem.len() == 0 { 0 } else { 1 })
+    }
+    .Some(setup_window())
+}
+
+priv fn target_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("LOCALAPPDATA") ?? "C:"}\\Programs\\BFE" }
+
+/// What each option should be: as given (`desktop=1`), else as it already is, else its default.
+priv fn chosen_options(args: Vec<str>) -> Vec<bool> needs { Native, std.Unsafe, std.sys.Env } {
+    let out: Vec<bool> = []
+    for o in OPTIONS {
+        if args.contains("${o.0}=1") {
+            out.push(true)
+        } else if args.contains("${o.0}=0") {
+            out.push(false)
+        } else { out.push(present(o.0)) }
+    }
+    out
+}
+priv fn present(option: str) -> bool needs { Native, std.Unsafe } {
+    let fresh = reg_text(UNINSTALL_KEY, "DisplayVersion").len() == 0
+    if option == "desktop" { return stat_path(shortcut_path("shell:Desktop")) is .Some(_) }
+    if option == "menus" { return fresh || reg_text("Software\\Classes\\Directory\\shell\\BFE", "").len() > 0 }
+    if option == "startup" { return reg_text("Software\\Microsoft\\Windows\\CurrentVersion\\Run", "BFE").len() > 0 }
+    opens_by_default()
+}
+
+/// Copies this program into place and lets the copy finish. Returns what went wrong, or "".
+priv fn install(options: Vec<bool>) -> str needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if !close_windows() { return "BFE is still open. Close its windows and try again." }
+    let dir = target_dir()
+    let exe = "$dir\\BFE.exe"
+    if std.text.ascii_lower_str(exe) != std.text.ascii_lower_str(exe_path()) {
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return "Windows could not create $dir." }
+        let from = wide(exe_path())
+        defer free(from)
+        let part = wide("$exe.new")
+        defer free(part)
+        let to = wide(exe)
+        defer free(to)
+        if lo(Os.CopyFileExW(from, part, 0, 0, 0, 0)) == 0 { return "BFE could not be copied: ${error_text(last_error())}" }
+        // The old version stays whole until the new file is complete.
+        if !replaced(part, to) {
+            let why = last_error()
+            Os.DeleteFileW(part)
+            return "The old version could not be replaced: ${error_text(why)}"
+        }
+    }
+    let line = "--finish"
+    for i in 0..OPTIONS.len() { line.push(" ${OPTIONS[i].0}=${if options[i] { "1" } else { "0" }}") }
+    if run_wait(exe, line) != 0 { return "BFE was copied, but Windows refused some of its shortcuts or menu entries." }
+    ""
+}
+/// A program that has just closed can stay locked for a moment, so this tries for fifteen seconds.
+priv fn replaced(part: u64, to: u64) -> bool needs { Native } {
+    for _ in 0..75 {
+        if lo(Os.MoveFileExW(part, to, 9)) != 0 { return true }
+        Os.Sleep(200)
+    }
+    false
+}
+
+/// Runs in the installed copy: writes the licence file, shortcuts and registry entries.
+priv fn finish_setup(args: Vec<str>) -> u8 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    Os.OleInitialize(0)
+    let dir = exe_dir()
+    let exe = exe_path()
+    let options = chosen_options(args)
+    let ok = write_licences("$dir\\LICENSES.txt")
+    ok = make_shortcut(shortcut_path("shell:Programs"), exe) && ok
+    let desk = shortcut_path("shell:Desktop")
+    if options[0] { ok = make_shortcut(desk, exe) && ok } else { drop_shortcut(desk, exe) }
+    ok = add_to_menus(options[1] || options[3]) && ok
+    ok = start_at_sign_in(options[2]) && ok
+    ok = open_by_default(options[3]) && ok
+    let entries: [(str, str); 7] = [
+        ("DisplayName", "BFE File Explorer"), ("DisplayVersion", VERSION), ("Publisher", "Muhammad Rehan Saghir"),
+        ("DisplayIcon", exe.clone()), ("InstallLocation", dir.clone()),
+        ("UninstallString", "\"$exe\" --uninstall"), ("QuietUninstallString", "\"$exe\" --uninstall --silent"),
+    ]
+    for e in entries { ok = reg_put(UNINSTALL_KEY, e.0, e.1) && ok }
+    let size = if stat_path(exe) is .Some(e) { e.size / 1024 } else { 0 }
+    let numbers: [(str, u64); 3] = [("NoModify", 1), ("NoRepair", 1), ("EstimatedSize", size)]
+    for e in numbers { ok = reg_number(UNINSTALL_KEY, e.0, e.1) && ok }
+    Os.SHChangeNotify(0x0800_0000, 0, 0, 0)
+    if ok { 0 } else { 1 }
+}
+
+/// Removes everything the installer added. Settings go only when asked, and only BFE's own files.
+priv fn uninstall(silent: bool, settings_too: bool) -> u8 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    Os.OleInitialize(0)
+    let dir = exe_dir()
+    let exe = exe_path()
+    let ours = std.text.ascii_lower_str(reg_text(UNINSTALL_KEY, "InstallLocation")) == std.text.ascii_lower_str(dir)
+    if !ours {
+        if !silent { tell(0, "This copy of BFE was not installed by its setup program. Delete its folder to remove it.", 0x40) }
+        return 1
+    }
+    if !silent && alert(0, "Remove BFE from this computer? Your own files are not touched.", 0x24) != 6 { return 2 }
+    let wipe = settings_too || (!silent && alert(0, "Also delete BFE's settings, bookmarks and activity history?", 0x124) == 6)
+    if !close_windows() {
+        if !silent { tell(0, "BFE is still open. Close its windows and try again.", 0x30) }
+        return 1
+    }
+    let _ = add_to_menus(false)
+    let _ = start_at_sign_in(false)
+    drop_shortcut(shortcut_path("shell:Programs"), exe)
+    drop_shortcut(shortcut_path("shell:Desktop"), exe)
+    if wipe {
+        let data = data_dir()
+        for f in ["settings.json", "settings.bad.json", "activity.log"] { drop_file("$data\\$f") }
+        drop_folder(data)
+    }
+    drop_file("$dir\\LICENSES.txt")
+    // A running program cannot be deleted, but it can be moved: Windows clears the temp folder.
+    let from = wide(exe)
+    defer free(from)
+    let to = wide("${std.sys.Env.var("TEMP") ?? dir}\\bfe-removed-${Os.GetTickCount64()}.exe")
+    defer free(to)
+    let moved = lo(Os.MoveFileExW(from, to, 0)) != 0
+    drop_folder(dir)
+    reg_drop_tree(UNINSTALL_KEY)
+    Os.SHChangeNotify(0x0800_0000, 0, 0, 0)
+    if !silent { tell(0, if moved { "BFE was removed." } else { "BFE was removed. Delete $exe to finish." }, 0x40) }
+    0
+}
+
+/// Asks every window using these settings to close, and waits for up to fifteen seconds.
+priv fn close_windows() -> bool needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    for w in windows_using(user_dir()) { let _ = Os.PostMessageW(w, 0x10, 0, 0) }
+    for _ in 0..150 {
+        if windows_using(user_dir()).len() == 0 { return true }
+        Os.Sleep(100)
+    }
+    false
+}
+
+priv fn write_licences(path: str) -> bool needs { Native, std.Unsafe, std.sys.Fs } {
+    let all = std.sys.Fs.read(exe_path()) catch { std.sys.IoError { .. } => return false }
+    let Option.Some((from, to)) = licence_range(all) else { return true }
+    std.sys.Fs.write_atomic(path, all[from..to]) catch { std.sys.IoError { .. } => return false }
+    true
+}
+/// Where the licence text sits in the program file; `None` for a build without one.
+pub fn licence_range(all: Vec<u8>) -> Option<(u64, u64)> {
+    let n = all.len()
+    if n < 16 { return .None }
+    for i in 0..8 { if all[n - 8 + i] != MAGIC.byte(i) { return .None } }
+    let size: u64 = 0
+    for i in 0..8 {
+        let d = all[n - 16 + i]
+        if d < '0' || d > '9' { return .None }
+        size = size * 10 + (d - '0').to_u64()
+    }
+    if size + 16 > n { return .None }
+    .Some((n - 16 - size, n - 16))
+}
+
+priv fn drop_file(path: str) needs { Native, std.Unsafe } {
+    let w = wide(path)
+    defer free(w)
+    let _ = Os.DeleteFileW(w)
+}
+/// Removes the folder only when nothing else is in it.
+priv fn drop_folder(path: str) needs { Native, std.Unsafe } {
+    let w = wide(path)
+    defer free(w)
+    let _ = Os.RemoveDirectoryW(w)
+}
+
+// Shortcuts, through IShellLink and IPersistFile
+
+priv fn shortcut_path(folder: str) -> str needs { Native, std.Unsafe } {
+    let pidl = parse_pidl(folder)
+    defer Os.CoTaskMemFree(pidl)
+    "${pidl_name(pidl, NAME_FILESYSTEM)}\\BFE.lnk"
+}
+priv fn make_shortcut(path: str, exe: str) -> bool needs { Native, std.Unsafe } {
+    let link = create("{00021401-0000-0000-C000-000000000046}", "{000214F9-0000-0000-C000-000000000046}")
+    if link == 0 { return false }
+    defer release(link)
+    let e = wide(exe)
+    defer free(e)
+    let about = wide("BFE File Explorer")
+    defer free(about)
+    let p = wide(path)
+    defer free(p)
+    com2(link, 20, e)
+    com2(link, 7, about)
+    let file = qi(link, "{0000010B-0000-0000-C000-000000000046}")
+    defer release(file)
+    file != 0 && hr_ok(com3(file, 6, p, 1))
+}
+/// Deletes a shortcut only if it still leads to this program.
+priv fn drop_shortcut(path: str, exe: str) needs { Native, std.Unsafe } {
+    let link = create("{00021401-0000-0000-C000-000000000046}", "{000214F9-0000-0000-C000-000000000046}")
+    defer release(link)
+    let file = if link == 0 { 0 } else { qi(link, "{0000010B-0000-0000-C000-000000000046}") }
+    defer release(file)
+    let p = wide(path)
+    defer free(p)
+    let to = zalloc(2048)
+    defer free(to)
+    if file == 0 || !hr_ok(com3(file, 5, p, 0)) { return }
+    com5(link, 3, to, 1000, 0, 0)
+    if std.text.ascii_lower_str(text_at(to)) == std.text.ascii_lower_str(exe) { let _ = Os.DeleteFileW(p) }
+}
+
+/// Runs a program, waits up to a minute and returns its exit code; 999 when it did not start.
+priv fn run_wait(exe: str, args: str) -> u64 needs { Native, std.Unsafe } {
+    let s = zalloc(112)
+    defer free(s)
+    let e = wide(exe)
+    defer free(e)
+    let a = wide(args)
+    defer free(a)
+    put32(s, 0, 112)
+    put32(s, 4, 0x540)
+    put64(s, 24, e)
+    put64(s, 32, a)
+    if lo(Os.ShellExecuteExW(s)) == 0 || get64(s, 104) == 0 { return 999 }
+    let p = get64(s, 104)
+    defer Os.CloseHandle(p)
+    let code = zalloc(4)
+    defer free(code)
+    put32(code, 0, 999)
+    if lo(Os.WaitForSingleObject(p, 60_000)) == 0 { let _ = Os.GetExitCodeProcess(p, code) }
+    get32(code, 0)
+}
+
+// The setup window
+
+priv fn setup_window() -> u8 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    modern_controls()
+    register_class("BfeSetup", Os.setupproc_ptr().raw())
+    let cls = wide("BfeSetup")
+    defer free(cls)
+    let title = wide("Install BFE $VERSION")
+    defer free(title)
+    let w = Os.CreateWindowExW(0, cls, title, 0x00CA_0000, 0x8000_0000, 0x8000_0000, 100, 100, 0, 0, Os.GetModuleHandleW(0), 0)
+    if w == 0 { return 1 }
+    let u = Ui { hwnd: w, dpi: lo(Os.GetDpiForWindow(w)), dark: false }
+    let font = make_font(u.dpi, 14, "Segoe UI")
+    defer Os.DeleteObject(font)
+    Os.MoveWindow(w, (Os.GetSystemMetrics(0) - px(u, 520)) / 2, (Os.GetSystemMetrics(1) - px(u, 380)) / 2, px(u, 520), px(u, 380), 1)
+    let kids: Vec<u64> = []
+    let intro = child(w, "STATIC", "BFE installs for you only, in\n${target_dir()}\nWindows Explorer stays installed. BFE sends no data anywhere.", 0x1000_0080, 0)
+    place(intro, Rect { x: px(u, 24), y: px(u, 20), w: px(u, 460), h: px(u, 66) })
+    kids.push(intro)
+    let now = chosen_options([])
+    for i in 0..OPTIONS.len() {
+        let c = child(w, "BUTTON", OPTIONS[i].1, 0x1001_0003, ID_OPTION + i)
+        place(c, Rect { x: px(u, 24), y: px(u, 100 + i * 32), w: px(u, 460), h: px(u, 26) })
+        let _ = Os.SendMessageW(c, 0xF1, if now[i] { 1 } else { 0 }, 0)
+        kids.push(c)
+    }
+    let open = child(w, "BUTTON", "Open BFE when finished", 0x1001_0003, ID_LAUNCH)
+    place(open, Rect { x: px(u, 24), y: px(u, 240), w: px(u, 460), h: px(u, 26) })
+    let _ = Os.SendMessageW(open, 0xF1, 1, 0)
+    let go = child(w, "BUTTON", "Install", 0x1001_0001, 1)
+    place(go, Rect { x: px(u, 280), y: px(u, 290), w: px(u, 100), h: px(u, 32) })
+    let no = child(w, "BUTTON", "Cancel", 0x1001_0000, 2)
+    place(no, Rect { x: px(u, 390), y: px(u, 290), w: px(u, 100), h: px(u, 32) })
+    for k in [open, go, no] { kids.push(k) }
+    for k in kids { Os.SendMessageW(k, 0x30, font, 1) }
+    Os.ShowWindow(w, 5)
+    Os.SetFocus(go)
+    let msg = zalloc(48)
+    defer free(msg)
+    loop {
+        let got = lo(Os.GetMessageW(msg, 0, 0, 0))
+        if got == 0 || got == 0xFFFF_FFFF { break }
+        if lo(Os.IsDialogMessageW(w, msg)) == 0 {
+            Os.TranslateMessage(msg)
+            Os.DispatchMessageW(msg)
+        }
+    }
+    if get64(msg, 16) == 0 { 0 } else { 2 }
+}
+
+priv fn install_clicked(w: u64) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let options: Vec<bool> = []
+    for i in 0..OPTIONS.len() { options.push(lo(Os.SendMessageW(Os.GetDlgItem(w, ID_OPTION + i), 0xF0, 0, 0)) == 1) }
+    let launch = lo(Os.SendMessageW(Os.GetDlgItem(w, ID_LAUNCH), 0xF0, 0, 0)) == 1
+    Os.EnableWindow(Os.GetDlgItem(w, 1), 0)
+    let problem = install(options)
+    Os.EnableWindow(Os.GetDlgItem(w, 1), 1)
+    if problem.len() > 0 { return tell(w, problem, 0x30) }
+    if launch {
+        let exe = wide("${target_dir()}\\BFE.exe")
+        let _ = shell_run(w, "", exe, "", "", 0)
+        free(exe)
+    } else { tell(w, "BFE is installed. You can start it from the Start menu.", 0x40) }
+    Os.PostQuitMessage(0)
+}
+
+@c_fn("bfe_setupproc")
+pub fn setupproc(w: u64, m64: u64, wp: u64, lp: u64) -> u64 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Native } {
+        let m = lo(m64)
+        if m == 0x111 && (wp & 0xFFFF) == 1 && (wp >> 16) == 0 {
+            install_clicked(w)
+            return 0
+        }
+        if m == 0x10 || (m == 0x111 && (wp & 0xFFFF) == 2) {
+            Os.PostQuitMessage(2)
+            return 0
+        }
+        Os.DefWindowProcW(w, m, wp, lp)
+    } } }
+}

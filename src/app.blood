@@ -1,0 +1,572 @@
+/// The main window: state, start-up, messages and command dispatch.
+///
+/// State lives in one `std.hot` box whose handle is the window's user data. Win32 calls can call
+/// back into the window procedure, so code copies what it needs out of the box (`ui`, `current`)
+/// and makes the call outside the lease; `edit` closures only change fields.
+namespace bfe
+
+@derive(Copy)
+pub struct Ui {
+    hwnd: u64 = 0, dpi: u64 = 96, dark: bool = false
+    font: u64 = 0, icons: u64 = 0
+    tree: u64 = 0, tree_host: u64 = 0
+    addr: u64 = 0, search: u64 = 0, preview: u64 = 0, status: u64 = 0
+    active: u64 = 0, drag: u64 = 0
+    sel_mark: u64 = 0
+    rename_pidl: u64 = 0, rename_tries: u64 = 0, pick_only: bool = false
+    tip: u64 = 0
+    /// A second window: it leaves the saved tabs and window position to the first.
+    second: bool = false
+    /// The settings file could not be read, so it must not be replaced.
+    no_save: bool = false
+}
+
+pub struct Tab {
+    host: u64, eb: u64, sink: u64, cookie: u64
+    title: str = "", path: str = ""
+    history: Vec<u64> = [], at: u64 = 0, moving: bool = false
+    /// Where `at` returns to if the step under way fails.
+    was_at: u64 = 0
+}
+
+pub struct Search { pidl: u64, address: str }
+
+pub struct App {
+    ui: Ui
+    set: Settings
+    tabs: Vec<Tab> = []
+    closed: Vec<str> = []
+    /// What the last Delete removed, and what the last Undo of one brought back.
+    deleted: Vec<str> = [], restored: Vec<str> = []
+    /// ID lists behind the breadcrumb buttons, outermost first.
+    crumbs: Vec<u64> = []
+    /// Saved tabs on a drive or share that is away; they are saved again for the next start.
+    away: Vec<str> = []
+    /// Search folders and their addresses: the shell cannot name one in a form it can open again.
+    searches: Vec<Search> = []
+    pv_handler: u64 = 0, pv_bitmap: u64 = 0, pv_gen: u64 = 0
+    pv_lines: Vec<str> = []
+}
+
+/// The parts of the active tab a command needs, copied out of the box.
+@derive(Copy)
+pub struct Current { host: u64 = 0, eb: u64 = 0, can_back: bool = false, can_forward: bool = false }
+
+pub const WM_NAVIGATED: u64 = 0x8001
+/// Save the settings and share them with other windows.
+pub const WM_KEEP: u64 = 0x8006
+pub const WM_RETHEME: u64 = 0x8002
+priv const WM_RELOAD: u64 = 0x8004
+priv const IDLE_POLL_MS: u64 = 1000
+priv const T_POLL: u64 = 1
+pub const T_RENAME: u64 = 2
+priv const T_SAVE: u64 = 3
+priv const T_QUIT: u64 = 4
+priv const POLL_MS: u64 = 200
+
+pub fn app_box(h: u64) -> u64 needs { Native } { Os.GetWindowLongPtrW(h, neg(21)) }
+pub fn ui(h: u64) -> Ui needs { Native } {
+    std.hot.with_box<App, Ui>(app_box(h)) { a => a.ui }
+}
+pub fn settings(h: u64) -> Settings needs { Native } {
+    std.hot.with_box<App, Settings>(app_box(h)) { a => a.set.clone() }
+}
+pub fn current(h: u64) -> Current needs { Native } {
+    std.hot.with_box<App, Current>(app_box(h)) { a => current_of(a) }
+}
+priv fn current_of(a: App) -> Current {
+    if a.ui.active >= a.tabs.len() { return Current {} }
+    let at = a.tabs[a.ui.active].at
+    Current {
+        host: a.tabs[a.ui.active].host, eb: a.tabs[a.ui.active].eb,
+        can_back: at > 0, can_forward: at + 1 < a.tabs[a.ui.active].history.len(),
+    }
+}
+pub fn current_path(h: u64) -> str needs { Native } {
+    std.hot.with_box<App, str>(app_box(h)) { a => if a.ui.active < a.tabs.len() { a.tabs[a.ui.active].path.clone() } else { "" } }
+}
+
+pub fn px(u: Ui, v: u64) -> u64 { v * u.dpi / 96 }
+
+pub fn say(h: u64, text: str) needs { Native, std.Unsafe } { set_text(ui(h).status, text) }
+
+/// Shows an error the user has to see: `what` failed, with the system's reason.
+pub fn report(h: u64, what: str, code: u64) needs { Native, std.Unsafe } {
+    let _ = alert(h, "$what\n\n${error_text(code)}", 0x10)
+}
+pub fn tell(h: u64, text: str, flags: u64) needs { Native, std.Unsafe } { let _ = alert(h, text, flags) }
+pub fn alert(h: u64, text: str, flags: u64) -> u64 needs { Native, std.Unsafe } {
+    let t = wide(text)
+    defer free(t)
+    let c = wide("BFE")
+    defer free(c)
+    lo(Os.MessageBoxW(h, t, c, flags))
+}
+
+pub fn register_class(name: str, proc: u64) needs { Native, std.Unsafe } {
+    let wc = zalloc(80)
+    defer free(wc)
+    put32(wc, 0, 80)
+    put64(wc, 8, proc)
+    put64(wc, 24, Os.GetModuleHandleW(0))
+    put64(wc, 32, Os.LoadIconW(Os.GetModuleHandleW(0), 1))
+    put64(wc, 40, Os.LoadCursorW(0, 32_512))
+    let n = wide(name)
+    defer free(n)
+    put64(wc, 64, n)
+    Os.RegisterClassExW(wc)
+}
+
+pub fn child(parent: u64, cls: str, text: str, style: u64, id: u64) -> u64 needs { Native, std.Unsafe } {
+    let c = wide(cls)
+    defer free(c)
+    let t = wide(text)
+    defer free(t)
+    Os.CreateWindowExW(0, c, t, 0x4000_0000 | style, 0, 0, 0, 0, parent, id, Os.GetModuleHandleW(0), 0)
+}
+
+/// Turns on version 6 common controls with the manifest every Windows ships in shell32.dll.
+priv fn modern_controls() needs { Native, std.Unsafe } {
+    let dll = wide("shell32.dll")
+    defer free(dll)
+    let path = zalloc(1040)
+    defer free(path)
+    Os.GetModuleFileNameW(Os.GetModuleHandleW(dll), path, 519)
+    let ctx = zalloc(56)
+    defer free(ctx)
+    put32(ctx, 0, 56)
+    put32(ctx, 4, 8)
+    put64(ctx, 8, path)
+    put64(ctx, 32, 124)
+    let act = Os.CreateActCtxW(ctx)
+    let cookie = zalloc(8)
+    defer free(cookie)
+    if act != std.u64.MAX { Os.ActivateActCtx(act, cookie) }
+}
+
+/// The folder named on the command line, and whether `--window` asked for a second window.
+priv fn command_line() -> (str, bool) needs { std.sys.Env } {
+    let (folder, second) = ("", false)
+    for a in std.os.args() {
+        // Windows passes a drive as "C:\", whose last quote the parser takes literally.
+        if a == "--window" { second = true } else { folder = a.replace("\"", "\\") }
+    }
+    (folder, second)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Native } { run() } } }
+}
+
+priv fn run() -> u8 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if setup_command() is .Some(code) { return code }
+    Os.OleInitialize(0)
+    let (folder, second) = command_line()
+    if !second { for w in sibling_windows() { if hand_over(w, folder) { return 0 } } }
+    modern_controls()
+    let read = read_settings()
+    let no_save = read is .None
+    let set = read ?? Settings {}
+    allow_dark(is_dark(set.theme))
+    register_class("BfeMain", Os.wndproc_ptr().raw())
+    register_class("BfePane", Os.wndproc_ptr().raw())
+    register_class("BfeTool", Os.toolproc_ptr().raw())
+    register_class("BfePrefs", Os.prefsproc_ptr().raw())
+    let cls = wide("BfeMain")
+    let title = wide("BFE")
+    let h = Os.CreateWindowExW(0, cls, title, 0x02CF_0000, 0x8000_0000, 0x8000_0000, 1180, 760, 0, 0, Os.GetModuleHandleW(0), 0)
+    free(cls)
+    free(title)
+    if h == 0 { return 2 }
+    let u = Ui { hwnd: h, dpi: lo(Os.GetDpiForWindow(h)), dark: is_dark(set.theme), second: second, no_save: no_save }
+    let saved = set.tabs.clone()
+    let last = set.active_tab
+    let start = set.startup.clone()
+    let restore = set.restore_session
+    Os.SetWindowLongPtrW(h, neg(21), std.hot.box_new<App>(App { ui: u, set: move set }))
+    mark_window(h)
+    create_chrome(h)
+    retheme(h)
+    if restore && !second && saved.len() > 0 { restore_tabs(h, saved, last) }
+    if folder.len() > 0 { open_tab(h, folder) } else if tab_count(h) == 0 { open_tab(h, start) }
+    if tab_count(h) == 0 { open_tab(h, "shell:MyComputerFolder") }
+    if second || !restore_placement(h) { Os.ShowWindow(h, 5) }
+    layout(h)
+    // A window that opens behind others gets no WM_ACTIVATE.
+    if Os.GetForegroundWindow() != h { Os.SetTimer(h, T_POLL, IDLE_POLL_MS, 0) }
+    if no_save { alert(h, "BFE could not read its settings in ${data_dir()}. It uses the defaults and will not save changes.", 0x30) }
+    let refs = process_reference()
+    let msg = zalloc(48)
+    loop {
+        let got = lo(Os.GetMessageW(msg, 0, 0, 0))
+        if got == 0 || got == 0xFFFF_FFFF { break }
+        if !pre_translate(h, msg) {
+            Os.TranslateMessage(msg)
+            Os.DispatchMessageW(msg)
+        }
+    }
+    finish_shell_work(refs)
+    0
+}
+
+/// Gives the shell a counted reference to this process, which it holds while a copy, move or
+/// delete started from the file list runs on its own thread. Returns the counter's address.
+priv fn process_reference() -> u64 needs { Native, std.Unsafe } {
+    let refs = zalloc(16)
+    if hr_ok(Os.SHCreateThreadRef(refs, refs + 8)) { Os.SHSetInstanceExplorer(get64(refs, 8)) }
+    refs
+}
+/// Keeps the process alive, without a window of its own, until the shell has finished. An
+/// extension can leak its reference, so 10 seconds without a progress window end the wait.
+priv fn finish_shell_work(refs: u64) needs { Native, std.Unsafe } {
+    if get64(refs, 8) == 0 { return }
+    release(get64(refs, 8))
+    let msg = zalloc(48)
+    defer free(msg)
+    Os.SetTimer(0, 0, 100, 0)
+    let busy = Os.GetTickCount64()
+    while get32(refs, 0) > 0 && Os.GetTickCount64() - busy < 10_000 {
+        let got = lo(Os.GetMessageW(msg, 0, 0, 0))
+        if got == 0xFFFF_FFFF { return }
+        if got == 0 { continue }
+        if get32(msg, 8) == 0x113 && get64(msg, 0) == 0 && own_windows("OperationStatusWindow").len() > 0 { busy = Os.GetTickCount64() }
+        Os.TranslateMessage(msg)
+        Os.DispatchMessageW(msg)
+    }
+}
+
+pub fn chord_now(vk: u64) -> u64 needs { Native } {
+    let c = vk
+    if (Os.GetKeyState(0x11) & 0x8000) != 0 { c += CTRL }
+    if (Os.GetKeyState(0x10) & 0x8000) != 0 { c += SHIFT }
+    if (Os.GetKeyState(0x12) & 0x8000) != 0 { c += ALT }
+    c
+}
+
+/// The file list's own keys for deleting and undoing go through BFE, which can undo a delete.
+priv fn file_key(h: u64, chord: u64) -> bool needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let id = match chord {
+        0x2E => C_DELETE
+        x if x == SHIFT + 0x2E => C_PURGE
+        x if x == CTRL + 0x5A => C_UNDO
+        x if x == CTRL + 0x59 => C_REDO
+        _ => 0
+    }
+    // Later changes made by the file list belong to the shell's undo again.
+    if chord == CTRL + 0x56 || chord == 0x71 { note_deleted(h, []) }
+    if id != 0 { run_command(h, id) }
+    id != 0
+}
+
+/// Routes a key first to BFE's shortcuts, then to the shell view, then to dialog navigation.
+priv fn pre_translate(h: u64, msg: u64) -> bool needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let m = get32(msg, 8)
+    let root = Os.GetAncestor(get64(msg, 0), 2)
+    if root != h && root != 0 {
+        let name = class_name(root)
+        return (name == "BfeTool" || name == "BfePrefs") && lo(Os.IsDialogMessageW(root, msg)) != 0
+    }
+    if m < 0x100 || m > 0x109 || Os.IsWindow(h) == 0 { return false }
+    let u = ui(h)
+    let target = get64(msg, 0)
+    if target != h && lo(Os.IsChild(h, target)) == 0 { return false }
+    let vk = get64(msg, 16)
+    if m == 0x100 || m == 0x104 {
+        if target == u.addr || target == u.search {
+            if vk == 0x0D {
+                if target == u.addr { address_enter(h) } else { search_enter(h) }
+                return true
+            }
+            if vk == 0x28 && target == u.search {
+                recent_searches(h)
+                return true
+            }
+            if vk == 0x1B {
+                if target == u.addr { show_address(h, false) } else { search_clear(h) }
+                focus_view(h)
+                return true
+            }
+        }
+        let chord = chord_now(vk)
+        let id = command_for_key(h, chord)
+        if id != 0 {
+            run_command(h, id)
+            return true
+        }
+        if chord >= CTRL + 0x31 && chord <= CTRL + 0x39 {
+            select_tab(h, chord - CTRL - 0x31)
+            return true
+        }
+    }
+    let cur = current(h)
+    if cur.host != 0 && lo(Os.IsChild(cur.host, target)) != 0 {
+        if m == 0x100 && class_name(target) != "Edit" && file_key(h, chord_now(vk)) { return true }
+        let io = qi(cur.eb, IID_INPUT_OBJECT)
+        defer release(io)
+        return io != 0 && lo(com2(io, 5, msg)) == 0
+    }
+    if lo(Os.IsChild(u.tree_host, target)) != 0 { return false }
+    lo(Os.IsDialogMessageW(h, msg)) != 0
+}
+
+@c_fn("bfe_wndproc")
+pub fn wndproc(h: u64, m: u64, w: u64, l: u64) -> u64 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Native } {
+        if app_box(h) == 0 { return Os.DefWindowProcW(h, m, w, l) }
+        on_message(h, lo(m), w, l)
+    } } }
+}
+
+priv fn on_message(h: u64, m: u64, w: u64, l: u64) -> u64 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if m == 0x0F { // WM_PAINT
+        paint(h)
+        return 0
+    }
+    if m == 0x14 { return 1 } // WM_ERASEBKGND
+    if m == 0x05 { // WM_SIZE
+        if w != 1 { layout(h) }
+        return 0
+    }
+    if m == 0x06 { // WM_ACTIVATE
+        if (w & 0xFFFF) == 0 {
+            Os.SetTimer(h, T_POLL, IDLE_POLL_MS, 0)
+        } else {
+            Os.SetTimer(h, T_POLL, POLL_MS, 0)
+            if (w >> 16) == 0 { focus_view(h) }
+        }
+        return 0
+    }
+    if m == 0x111 { // WM_COMMAND
+        if (w >> 16) == 0 { run_command(h, w & 0xFFFF) }
+        return 0
+    }
+    if m == 0x4E && get32(l, 16) == 0xFFFF_FFF4 { return draw_button(h, l) } // WM_NOTIFY, NM_CUSTOMDRAW
+    if m == 0x4E && get32(l, 16) == 0xFFFF_FDEE { // TTN_GETDISPINFOW
+        tip_text(h, l)
+        return 0
+    }
+    if m == 0x133 || m == 0x138 { return edit_colors(h, w, l) } // WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC
+    if m == 0x113 { // WM_TIMER
+        if w == T_POLL { poll_selection(h) }
+        if w == T_RENAME { try_rename(h) }
+        if w == T_QUIT && own_windows("BfeTool").len() == 0 {
+            Os.KillTimer(h, T_QUIT)
+            Os.DestroyWindow(h)
+            return 0
+        }
+        if w == T_SAVE {
+            Os.KillTimer(h, T_SAVE)
+            store_session(h)
+        }
+        return 0
+    }
+    if m == 0x210 && (w & 0xFFFF) == 0x207 { // WM_PARENTNOTIFY: middle click on a tab closes it
+        let i = tab_under_cursor(h)
+        if i < tab_count(h) { close_tab(h, i) }
+        return 0
+    }
+    if m == 0x201 { return mouse_down(h, l & 0xFFFF, (l >> 16) & 0xFFFF) }
+    if m == 0x200 { return mouse_move(h, int(l & 0xFFFF)) }
+    if m == 0x202 {
+        if ui(h).drag != 0 { let _ = Os.PostMessageW(h, WM_KEEP, 0, 0) }
+        std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.drag = 0 }
+        Os.ReleaseCapture()
+        return 0
+    }
+    if m == 0x20 && w == h && set_split_cursor(h) { return 1 } // WM_SETCURSOR
+    if m == WM_NAVIGATED {
+        rebuild_bar(h)
+        Os.SetTimer(h, T_SAVE, 1500, 0)
+        return 0
+    }
+    if m == WM_THUMBNAIL {
+        thumbnail_ready(h, w, l)
+        return 0
+    }
+    if m == 0x4A { // WM_COPYDATA: another BFE was started
+        let Option.Some(folder) = handed(l) else { return 0 }
+        if lo(Os.IsIconic(h)) != 0 { Os.ShowWindow(h, 9) }
+        let _ = Os.SetForegroundWindow(h)
+        if folder.len() > 0 { open_tab(h, folder) }
+        return 1
+    }
+    if m == WM_RELOAD {
+        if read_settings() is .Some(s) {
+            drop_preview(h)
+            std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.set = s.clone() }
+            retheme(h)
+            rebuild_tools(h)
+        }
+        return 0
+    }
+    if m == WM_KEEP {
+        if !commit_settings(h) { say(h, "The settings could not be saved") }
+        return 0
+    }
+    if m == WM_RETHEME {
+        retheme(h)
+        return 0
+    }
+    if m == 0x1A && settings(h).theme == "system" { // WM_SETTINGCHANGE
+        Os.PostMessageW(h, WM_RETHEME, 0, 0)
+        return 0
+    }
+    if m == 0x2E0 { // WM_DPICHANGED
+        std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.dpi = w & 0xFFFF }
+        Os.SetWindowPos(h, 0, get32(l, 0), get32(l, 4), sub(get32(l, 8), get32(l, 0)), sub(get32(l, 12), get32(l, 4)), 0x14)
+        retheme(h)
+        return 0
+    }
+    if m == 0x10 { // WM_CLOSE
+        if tools_busy() && alert(h, "A task is still running in another BFE window. Stop it and close BFE?", 0x134) != 6 { return 0 }
+        if !store_session(h) { alert(h, "BFE could not save its settings to ${data_dir()}.", 0x30) }
+        // Hidden first: Windows can take seconds to let go of a folder it is still loading.
+        Os.ShowWindow(h, 0)
+        unmark_window(h)
+        for t in own_windows("BfeTool") { let _ = Os.SendMessageW(t, 0x10, 0, 0) }
+        if own_windows("BfeTool").len() == 0 {
+            Os.DestroyWindow(h)
+            return 0
+        }
+        // A stopped task still removes its partial file, and its window closes after that.
+        Os.SetTimer(h, T_QUIT, 50, 0)
+        return 0
+    }
+    if m == 0x11 { return if tools_busy() { 0 } else { 1 } } // WM_QUERYENDSESSION
+    if m == 0x16 { // WM_ENDSESSION
+        if w != 0 { let _ = store_session(h) }
+        return 0
+    }
+    if m == 0x02 { // WM_DESTROY
+        close_all(h)
+        Os.PostQuitMessage(0)
+        return 0
+    }
+    Os.DefWindowProcW(h, m, w, l)
+}
+
+/// Saves the settings and has other BFE windows load them.
+pub fn commit_settings(h: u64) -> bool needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let ok = store_session(h)
+    if ok { for w in sibling_windows() { if w != h { let _ = Os.PostMessageW(w, WM_RELOAD, 0, 0) } } }
+    ok
+}
+
+priv fn restore_tabs(h: u64, saved: Vec<str>, last: u64) needs { Native, std.Unsafe } {
+    let active: u64 = 0
+    for i in 0..saved.len() {
+        let p = saved[i].clone()
+        let before = tab_count(h)
+        open_tab(h, p)
+        if i == last { active = sub(tab_count(h), 1) }
+        let gone = p.starts_with("\\\\") || (is_absolute(p) && stat_path(p[0..3].clone()) is .None)
+        let opened = tab_count(h) > before
+        if gone && !opened {
+            std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.away.push(p.clone()) }
+        }
+    }
+    select_tab(h, active)
+}
+
+priv fn read_placement(h: u64) -> Vec<u64> needs { Native, std.Unsafe } {
+    let p = zalloc(44)
+    defer free(p)
+    put32(p, 0, 44)
+    let out: Vec<u64> = []
+    if lo(Os.GetWindowPlacement(h, p)) != 0 { for i in 0..11 { out.push(get32(p, i * 4)) } }
+    // Never start minimised.
+    if out.len() == 11 && out[2] == 2 { out[2] = 1 }
+    out
+}
+/// Shows the window where it last was. Windows moves it back if that monitor is gone.
+priv fn restore_placement(h: u64) -> bool needs { Native, std.Unsafe } {
+    let v = settings(h).placement.clone()
+    if v.len() != 11 || v[0] != 44 || (v[2] != 1 && v[2] != 3) { return false }
+    let p = zalloc(44)
+    defer free(p)
+    for i in 0..11 { put32(p, i * 4, lo(v[i])) }
+    lo(Os.SetWindowPlacement(h, p)) != 0
+}
+
+/// Remembers the open tabs and window position and saves the settings.
+pub fn store_session(h: u64) -> bool needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if ui(h).no_save { return true }
+    if ui(h).second {
+        let Option.Some(disk) = read_settings() else { return false }
+        let mine = settings(h)
+        mine.tabs = disk.tabs.clone()
+        mine.active_tab = disk.active_tab
+        mine.placement = disk.placement.clone()
+        return save_settings(mine)
+    }
+    let place = read_placement(h)
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        let open: Vec<str> = []
+        for t in a.tabs { if t.path.len() > 0 { open.push(t.path.clone()) } }
+        for p in a.away { open.push(p.clone()) }
+        a.set.tabs = move open
+        a.set.active_tab = a.ui.active
+        a.set.placement = move place
+    }
+    save_settings(settings(h))
+}
+
+pub fn run_command(h: u64, id: u64) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if id >= C_VISIT { return }
+    if id >= C_MARK { return open_bookmark(h, id - C_MARK) }
+    if id >= C_CRUMB { return open_crumb(h, id - C_CRUMB) }
+    if id >= C_TAB_CLOSE { return close_tab(h, id - C_TAB_CLOSE) }
+    if id >= C_TAB { return select_tab(h, id - C_TAB) }
+    if id >= C_VIEW && id < C_VIEW + 8 { return set_view(h, VIEWS[id - C_VIEW]) }
+    if id >= C_TOOL && id <= C_TOOL + K_ATTRS { return open_tool(h, id - C_TOOL) }
+    if id == C_NEW_FOLDER || id == C_NEW_FILE || id == C_PASTE || id == C_RENAME || id == C_DUPLICATE { note_deleted(h, []) }
+    match id {
+        C_BACK => travel(h, false)
+        C_FORWARD => travel(h, true)
+        C_UP => go_up(h)
+        C_REFRESH => refresh(h)
+        C_HOME => go_to(h, settings(h).startup)
+        C_NEW_TAB => open_tab(h, if settings(h).tab_here { current_path(h) } else { settings(h).startup })
+        C_CLOSE_TAB => close_tab(h, ui(h).active)
+        C_DUP_TAB => open_tab(h, current_path(h))
+        C_REOPEN_TAB => reopen_tab(h)
+        C_NEXT_TAB => select_tab(h, (ui(h).active + 1) % std.num.max(tab_count(h), 1))
+        C_PREV_TAB => select_tab(h, (ui(h).active + tab_count(h) - 1) % std.num.max(tab_count(h), 1))
+        C_ADDRESS => show_address(h, true)
+        C_SEARCH => focus_search(h)
+        C_NEW_FOLDER => new_item(h, true)
+        C_NEW_FILE => new_item(h, false)
+        C_CUT => verb(h, "cut")
+        C_COPY => verb(h, "copy")
+        C_PASTE => folder_verb(h, "paste")
+        C_RENAME => rename(h)
+        C_DELETE => delete_selected(h, false)
+        C_PURGE => delete_selected(h, true)
+        C_PROPS => show_properties(h)
+        C_UNDO => undo(h)
+        C_REDO => redo(h)
+        C_SELECT_ALL => select_items(h, false)
+        C_INVERT => select_items(h, true)
+        C_DUPLICATE => duplicate(h)
+        C_COPY_PATH => copy_paths(h)
+        C_TREE => toggle_tree(h)
+        C_PREVIEW => toggle_preview(h)
+        C_BOOKMARK => add_bookmark(h)
+        C_TERMINAL => open_terminal(h)
+        C_EXPLORER => open_in_explorer(h)
+        C_HIDDEN => toggle_hidden(h)
+        C_THEME => next_theme(h)
+        C_LOCATION => open_location(h)
+        C_PREFS => open_prefs(h)
+        C_NEW_WINDOW => new_window(h)
+        C_TAB_LEFT => move_tab(h, false)
+        C_TAB_RIGHT => move_tab(h, true)
+        C_HISTORY => show_visits(h)
+        C_M_TOOLS => show_menu(h, id, [C_TOOL + K_COPY, C_TOOL + K_MOVE, 0, C_TOOL + K_PACK, C_TOOL + K_UNPACK, 0, C_TOOL + K_FIND, C_TOOL + K_DUPES, C_TOOL + K_SIZES, C_TOOL + K_COMPARE, C_TOOL + K_HASH, C_TOOL + K_RENAME, 0, C_TOOL + K_TAGS, C_TOOL + K_ATTRS, C_TOOL + K_LINK, 0, C_TOOL + K_DRIVES, C_TOOL + K_LOG])
+        C_M_NEW => show_menu(h, id, [C_NEW_FOLDER, C_NEW_FILE])
+        C_M_VIEW => show_menu(h, id, [C_VIEW, C_VIEW + 1, C_VIEW + 2, C_VIEW + 3, C_VIEW + 4, C_VIEW + 5, C_VIEW + 6, C_VIEW + 7, 0, C_TREE, C_PREVIEW, C_HIDDEN])
+        C_M_MORE => show_menu(h, id, [C_UNDO, C_REDO, 0, C_SELECT_ALL, C_INVERT, C_DUPLICATE, C_COPY_PATH, C_LOCATION, C_PROPS, C_PURGE, 0, C_NEW_WINDOW, C_DUP_TAB, C_REOPEN_TAB, C_TAB_LEFT, C_TAB_RIGHT, 0, C_TERMINAL, C_EXPLORER, C_THEME, C_PREFS])
+        C_M_MARKS => show_bookmarks(h)
+        _ => {}
+    }
+}

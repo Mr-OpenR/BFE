@@ -1,0 +1,449 @@
+/// The tool window's read-only work, and batch rename. Everything here runs on a worker thread.
+namespace bfe
+
+pub fn run_job(j: Job) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    match j.kind {
+        K_HASH => job_hash(j)
+        K_DUPES => job_dupes(j)
+        K_SIZES => job_sizes(j)
+        K_FIND => job_find(j)
+        K_COMPARE => job_compare(j)
+        K_RENAME => job_rename(j)
+        K_PACK => job_pack(j)
+        K_UNPACK => job_unpack(j)
+        K_COPY => job_transfer(j, false)
+        K_MOVE => job_transfer(j, true)
+        K_DRIVES => job_drives(j)
+        K_LOG => job_log(j)
+        K_TAGS => job_tags(j)
+        K_LINK => job_link(j)
+        K_ATTRS => job_attrs(j)
+        _ => {}
+    }
+}
+
+pub fn input(j: Job, i: u64) -> str { if i < j.inputs.len() { j.inputs[i].clone() } else { "" } }
+
+/// Reports how a walk ended, listing every folder that could not be read.
+priv fn finish(j: Job, w: Walker, summary: str) needs { Native, std.Unsafe } {
+    for f in w.failed { row(j, "Not read\t$f") }
+    let missed = if w.failed.len() > 0 { ", ${many(w.failed.len(), "folder")} could not be read" } else { "" }
+    note(j, if stopped(j.ctl) { "Stopped. $summary$missed" } else { "$summary$missed" })
+}
+
+priv fn job_hash(j: Job) needs { Native, std.Unsafe } {
+    let count: u64 = 0
+    for p in j.paths {
+        if stopped(j.ctl) { break }
+        if stat_path(p) is .Some(e) { if is_dir(e) {
+            row(j, "${e.name}\t\tThis is a folder")
+            continue
+        } }
+        for alg in ["MD5", "SHA256", "SHA512"] {
+            note(j, "Reading ${base_name(p)}")
+            row(j, match hash_file(p, alg, j.ctl) { .Ok(d) => "${base_name(p)}\t$alg\t$d", .Err(e) => "${base_name(p)}\t$alg\t${error_text(e)}" })
+        }
+        count += 1
+    }
+    note(j, "${many(count, "file")} hashed")
+}
+
+/// Same-size files are hashed, and equal SHA-256 digests make a set.
+priv fn job_dupes(j: Job) needs { Native, std.Unsafe } {
+    let least = std.num.max((std.num.parse_u64(input(j, 1)) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }) * 1024, 1)
+    let w = Walker { todo: [input(j, 0)] }
+    let files: Vec<Entry> = []
+    while next_folder(mut w) is .Some(list) {
+        if stopped(j.ctl) { break }
+        for e in list { if !is_dir(e) && !e.link && e.size >= least { files.push(e.clone()) } }
+        if w.folders % 64 == 0 { note(j, "Listed ${many(files.len(), "file")}") }
+    }
+    files.sort_by({ a, b => b.size.cmp(a.size) })
+    let (sets, wasted): (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i < files.len() && !stopped(j.ctl) {
+        let end = i + 1
+        while end < files.len() && files[end].size == files[i].size { end += 1 }
+        if end - i > 1 {
+            note(j, "Comparing ${end - i} files of ${size_text(files[i].size)}")
+            let groups: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+            for k in i..end {
+                match hash_file(files[k].path, "SHA256", j.ctl) {
+                    .Ok(d) => {
+                        let same: Vec<u64> = groups.get(d) ?? []
+                        same.push(k)
+                        groups.insert(d.clone(), move same)
+                    }
+                    .Err(e) => if e != 1223 { row(j, "${files[k].name}\t${parent_dir(files[k].path)}\t${error_text(e)}") }
+                }
+            }
+            for d in groups.keys_view() {
+                let same = groups.get(d) ?? []
+                if same.len() < 2 { continue }
+                sets += 1
+                wasted += files[i].size * (same.len() - 1)
+                let out: Vec<str> = []
+                for k in same { out.push("${files[k].name}\t${parent_dir(files[k].path)}\t${size_text(files[k].size)}\t$sets") }
+                emit(j, move out)
+            }
+        }
+        i = end
+    }
+    finish(j, w, "${many(sets, "set")} of duplicates, ${size_text(wasted)} could be freed")
+}
+
+/// A percentage and a bar, so shares can be compared at a glance.
+pub fn share_bar(part: u64, whole: u64) -> str {
+    if whole == 0 { return "" }
+    let percent = part * 100 / whole
+    let s = ""
+    for i in 0..10 { if i * 10 + 5 <= percent { s.push("\u{2588}") } }
+    "$percent%  $s"
+}
+
+struct Total { name: str, folder: str, size: u64, files: u64 }
+
+priv fn job_sizes(j: Job) needs { Native, std.Unsafe } {
+    let root = input(j, 0)
+    let w = Walker { todo: [] }
+    let totals: Vec<Total> = []
+    let top = match list_dir(root) {
+        .Ok(v) => v.clone()
+        .Err(e) => return note(j, error_text(e))
+    }
+    for e in top {
+        if stopped(j.ctl) { break }
+        if !is_dir(e) || e.link {
+            totals.push(Total { name: e.name.clone(), folder: root.clone(), size: e.size, files: 1 })
+            continue
+        }
+        note(j, "Measuring ${e.name}")
+        let (size, files): (u64, u64) = (0, 0)
+        w.todo.push(e.path.clone())
+        while next_folder(mut w) is .Some(list) {
+            if stopped(j.ctl) { break }
+            for f in list { if !is_dir(f) {
+                size += f.size
+                files += 1
+            } }
+        }
+        totals.push(Total { name: e.name.clone(), folder: e.path.clone(), size: size, files: files })
+    }
+    totals.sort_by({ a, b => b.size.cmp(a.size) })
+    let (sum, count): (u64, u64) = (0, 0)
+    for t in totals {
+        sum += t.size
+        count += t.files
+    }
+    let out: Vec<str> = []
+    for t in totals { out.push("${t.name}\t${size_text(t.size)}\t${share_bar(t.size, sum)}\t${t.files}\t${t.folder}") }
+    emit(j, move out)
+    finish(j, w, "${size_text(sum)} in ${many(count, "file")}")
+}
+
+/// Compiles a pattern for the linear-time engine, or tells the user what is wrong with it.
+pub fn pattern_of(j: Job, text: str) -> Option<regex.Pike> needs { Native } {
+    try { Option<regex.Pike>.Some(regex.pike_unicode(text)?) } catch {
+        regex.Refused { why, .. } => {
+            note(j, "That regular expression is not valid: $why")
+            .None
+        }
+    }
+}
+
+priv fn job_find(j: Job) needs { Native, std.Unsafe } {
+    let Option.Some(name) = pattern_of(j, input(j, 1)) else { return }
+    let by_text = input(j, 2).len() > 0
+    // (?m): `^` and `$` mean a line, as in other search tools.
+    let Option.Some(text) = pattern_of(j, "(?m)${input(j, 2)}") else { return }
+    let (nw, tw): (regex.PikeWork, regex.PikeWork) = (name.work(), text.work())
+    let w = Walker { todo: [input(j, 0)] }
+    let (hits, seen): (u64, u64) = (0, 0)
+    while next_folder(mut w) is .Some(list) {
+        if stopped(j.ctl) { break }
+        let out: Vec<str> = []
+        for e in list {
+            seen += 1
+            if regex.captures(name, mut nw, e.name) is .None { continue }
+            let line = if !by_text { 0 } else if is_dir(e) { std.u64.MAX } else { find_line(j, text, mut tw, e.path) }
+            if line == UNREADABLE { out.push("${e.name}\t${parent_dir(e.path)}\tCould not be read\t\t") }
+            if line >= UNREADABLE { continue }
+            hits += 1
+            out.push("${e.name}\t${parent_dir(e.path)}\t${if is_dir(e) { "" } else { size_text(e.size) }}\t${stamp_text(e.modified)}\t${if line == 0 { "" } else { "$line" }}")
+        }
+        emit(j, move out)
+        if w.folders % 32 == 0 { note(j, "$hits found, $seen checked") }
+    }
+    finish(j, w, "$hits found, $seen checked")
+}
+
+const UNREADABLE: u64 = 0xFFFF_FFFF_FFFF_FFFE
+/// The first matching line's number, `MAX` for none or `UNREADABLE`. Files with a NUL byte near the start are binary.
+priv fn find_line(j: Job, p: regex.Pike, mut w: regex.PikeWork, path: str) -> u64 needs { Native, std.Unsafe } {
+    let f = match open_read(path) { .Ok(v) => v, .Err(_) => return UNREADABLE }
+    defer Os.CloseHandle(f)
+    let buf = zalloc(BLOCK)
+    defer free(buf)
+    let line: u64 = 1
+    let part = std.bytes.Bytes.new()
+    loop {
+        let n = match read_some(f, buf, BLOCK) { .Ok(v) => v, .Err(_) => return UNREADABLE }
+        let had = part.len()
+        take_bytes(mut part, buf, n)
+        let d = part.view_of()
+        if line == 1 && had == 0 { for i in 0..std.num.min(d.len, 4096) { if d[i] == 0 { return std.u64.MAX } } }
+        // Search whole lines only; the unfinished last one waits for the next block.
+        let end = d.len
+        if n > 0 && d.len < BLOCK * 8 { while end > 0 && d[end - 1] != '\n' { end -= 1 } }
+        let at = regex.find_first_bytes(p, mut w, d[0..end], 0)
+        let stop = match at { .Some(s) => s.lo, .None => end }
+        for i in 0..stop { if d[i] == '\n' { line += 1 } }
+        if at is .Some(_) { return line }
+        if n == 0 || stopped(j.ctl) { return std.u64.MAX }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(d[end..d.len])
+        part = move rest
+    }
+}
+
+priv fn job_compare(j: Job) needs { Native, std.Unsafe, std.sys.Fs } {
+    let Option.Some(a) = stat_path(input(j, 0)) else { return note(j, "The left item does not exist") }
+    let Option.Some(b) = stat_path(input(j, 1)) else { return note(j, "The right item does not exist") }
+    if is_dir(a) != is_dir(b) { return note(j, "Choose two files or two folders") }
+    if is_dir(a) { compare_folders(j, a.path, b.path) } else { compare_files(j, a, b) }
+}
+
+/// Whether two files hold the same bytes, by size and then SHA-256.
+priv fn verdict(j: Job, a: Entry, b: Entry) -> str needs { Native, std.Unsafe } {
+    if a.size != b.size { return "Different" }
+    match (hash_file(a.path, "SHA256", j.ctl), hash_file(b.path, "SHA256", j.ctl)) {
+        (.Ok(x), .Ok(y)) => if x == y { "Same" } else { "Different" }
+        _ => "Not read"
+    }
+}
+
+const TEXT_MAX: u64 = 8_388_608
+priv fn compare_files(j: Job, a: Entry, b: Entry) needs { Native, std.Unsafe, std.sys.Fs } {
+    let v = verdict(j, a, b)
+    emit(j, ["$v\tContent\t${size_text(a.size)}\t${size_text(b.size)}", "\tModified\t${stamp_text(a.modified)}\t${stamp_text(b.modified)}"])
+    note(j, if v == "Same" { "The files are identical" } else if v == "Different" { "The files are different" } else { "A file could not be read" })
+    if v != "Different" || a.size > TEXT_MAX || b.size > TEXT_MAX { return }
+    let (x, y) = try { (std.sys.Fs.read_text(a.path)?, std.sys.Fs.read_text(b.path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            note(j, "The files are different. They cannot be compared line by line because they are not both UTF-8 text")
+            return
+        }
+    }
+    if x.contains("\0") || y.contains("\0") { return }
+    let (left, right): (Vec<str>, Vec<str>) = (x.lines(), y.lines())
+    let out: Vec<str> = []
+    for e in diff.diff_lines(x, y) {
+        if out.len() > 5000 { break }
+        if e.op == .Delete { for i in 0..e.a_len { out.push("Line removed\t${e.a_start + i + 1}\t${flat(left[e.a_start + i])}\t") } }
+        if e.op == .Insert { for i in 0..e.b_len { out.push("Line added\t${e.b_start + i + 1}\t\t${flat(right[e.b_start + i])}") } }
+    }
+    note(j, "The files are different: ${out.len()} changed lines")
+    emit(j, move out)
+}
+priv fn flat(s: str) -> str { s.replace("\t", "    ") }
+
+priv fn compare_folders(j: Job, left: str, right: str) needs { Native, std.Unsafe } {
+    // `E:\\` ends in a separator and other folders do not.
+    let (a, b) = (bare(left), bare(right))
+    let w = Walker { todo: [a.clone()] }
+    let seen: std.Set<str> = std.Set.new<str>()
+    let (same, other): (u64, u64) = (0, 0)
+    while next_folder(mut w) is .Some(list) {
+        if stopped(j.ctl) { break }
+        for e in list {
+            let rel = e.path[a.len()..e.path.len()].clone()
+            seen.insert(std.text.ascii_lower_str(rel))
+            let line = match stat_path("$b$rel") {
+                .None => "Only on the left\t$rel\t${size_text(e.size)}\t"
+                .Some(o) => if is_dir(e) && is_dir(o) { "" } else if is_dir(e) != is_dir(o) { "Different kind\t$rel\t\t" } else {
+                    let v = verdict(j, e, o)
+                    if v == "Same" { "" } else { "$v\t$rel\t${size_text(e.size)}, ${stamp_text(e.modified)}\t${size_text(o.size)}, ${stamp_text(o.modified)}" }
+                }
+            }
+            if line.len() > 0 {
+                other += 1
+                row(j, line)
+            } else if !is_dir(e) { same += 1 }
+        }
+        note(j, "$same the same, $other different")
+    }
+    let r = Walker { todo: [b.clone()], failed: w.failed.clone() }
+    while next_folder(mut r) is .Some(list) {
+        if stopped(j.ctl) { break }
+        for e in list {
+            let rel = e.path[b.len()..e.path.len()].clone()
+            if seen.contains(std.text.ascii_lower_str(rel)) || stat_path("$a$rel") is .Some(_) { continue }
+            other += 1
+            row(j, "Only on the right\t$rel\t\t${size_text(e.size)}")
+        }
+    }
+    finish(j, r, "${many(same, "file")} the same, ${many(other, "difference")}")
+}
+
+/// Whether Windows allows `name` for a file.
+pub fn valid_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 255 || name.ends_with(".") || name.ends_with(" ") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return false }
+    }
+    let stem = std.text.ascii_lower_str(name.split(".")[0].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '0' && stem.byte(3) <= '9' { return false }
+    true
+}
+
+/// The new name of the `n`th file: every match replaced, extension kept, `{n}` counted from 1.
+pub fn new_name(p: regex.Pike, mut w: regex.PikeWork, name: str, folder: bool, template: str, n: u64) -> Option<str> {
+    let (stem, ext): (str, str) = if folder { (name.clone(), "") } else { split_ext(name) }
+    let all = regex.captures_all_bytes(p, mut w, stem)
+    let out = std.bytes.Bytes.new()
+    let (at, hits): (u64, u64) = (0, 0)
+    for i in 0..all.len() {
+        let c = all.get(i)
+        let Option.Some(whole) = c.get(0) else { continue }
+        // `.*` also matches the empty end of the text; that is not another replacement.
+        if whole.lo == whole.hi && hits > 0 { continue }
+        out.push_str(stem[at..whole.lo])
+        regex.expand_template_into(template, stem, c, mut out)
+        at = whole.hi
+        hits += 1
+    }
+    if hits == 0 { return .None }
+    out.push_str(stem[at..stem.len()])
+    out.push_str(ext)
+    .Some((out.to_str() ?? "").replace("{n}", "$n"))
+}
+
+struct Change { path: str, old: str, new: str }
+
+/// Works out every new name first and refuses the whole batch if any would collide.
+priv fn job_rename(j: Job) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if input(j, 0).len() == 0 { return note(j, "Enter what to find") }
+    let Option.Some(p) = pattern_of(j, input(j, 0)) else { return }
+    let w = p.work()
+    let template = input(j, 1)
+    let plan: Vec<Change> = []
+    let taken: std.Set<str> = std.Set.new<str>()
+    let (bad, n): (u64, u64) = (0, 0)
+    let out: Vec<str> = []
+    for path in j.paths {
+        n += 1
+        let Option.Some(e) = stat_path(path) else {
+            out.push("${base_name(path)}\t\tNo longer exists\t${parent_dir(path)}")
+            continue
+        }
+        let made = new_name(p, mut w, e.name, is_dir(e), template, n) ?? e.name
+        let dir = parent_dir(path)
+        let target = join(dir, made)
+        let case_only = std.text.ascii_lower_str(made) == std.text.ascii_lower_str(e.name)
+        let why = if made == e.name { "Unchanged" }
+            else if !valid_name(made) || !exact(path) { "Windows does not allow this name" }
+            else if !taken.insert(std.text.ascii_lower_str(target)) { "Two files would get this name" }
+            else if !case_only && stat_path(target) is .Some(_) { "A file with this name exists" }
+            else { "Will be renamed" }
+        if why == "Will be renamed" { plan.push(Change { path: path.clone(), old: e.name.clone(), new: made.clone() }) } else if why != "Unchanged" { bad += 1 }
+        out.push("${e.name}\t$made\t$why\t$dir")
+    }
+    emit(j, move out)
+    if bad > 0 { return note(j, "$bad names have problems, so nothing was renamed") }
+    if input(j, 2) == "Preview" { return note(j, "${many(plan.len(), "file")} would be renamed. Nothing has changed yet.") }
+    let op = create(CLSID_FILE_OP, IID_FILE_OP)
+    defer release(op)
+    if op == 0 { return note(j, "Windows could not start the rename") }
+    // Undoable as one step, with Windows' own elevation and error prompts.
+    com2(op, 5, 0x2000_0040)
+    com2(op, 9, j.hwnd)
+    for c in plan {
+        let item = item_from_path(c.path)
+        let name = wide(c.new)
+        if item != 0 { com4(op, 12, item, name, 0) }
+        free(name)
+        release(item)
+    }
+    let hr = com1(op, 21)
+    let done: u64 = 0
+    for c in plan { if stat_path(join(parent_dir(c.path), c.new)) is .Some(_) { done += 1 } }
+    log_line("Renamed $done of ${many(plan.len(), "item")}")
+    note(j, if hr_ok(hr) && done == plan.len() { "${many(done, "file")} renamed. Ctrl+Z in the main window undoes it." } else { "$done of ${plan.len()} renamed: ${error_text(hr)}" })
+}
+
+const DRIVE_TYPES: [str; 7] = ["Unknown", "Not available", "Removable", "Local disk", "Network", "Optical", "RAM disk"]
+priv fn job_drives(j: Job) needs { Native, std.Unsafe } {
+    let mask = lo(Os.GetLogicalDrives())
+    let out: Vec<str> = []
+    for i in 0..26 {
+        if (mask >> i) & 1 == 0 || stopped(j.ctl) { continue }
+        let letter = std.bytes.Bytes.new()
+        letter.push_byte('A' + i.to_u8())
+        let root = "${letter.to_str() ?? ""}:\\"
+        note(j, "Reading $root")
+        out.push(drive_row(root))
+    }
+    let n = out.len()
+    emit(j, move out)
+    note(j, "$n drives")
+}
+priv fn drive_row(root: str) -> str needs { Native, std.Unsafe } {
+    let r = wide(root)
+    defer free(r)
+    let b = zalloc(1100)
+    defer free(b)
+    let kind = DRIVE_TYPES[std.num.min(lo(Os.GetDriveTypeW(r)), 6)].clone()
+    // An empty card reader or a disconnected network drive has no volume; that is not an error.
+    if lo(Os.GetVolumeInformationW(r, b, 260, 0, 0, 0, b + 560, 260)) == 0 { return "$root\t$kind\t\t\t\t\tNot ready\t$root" }
+    let label = text_at(b)
+    let fs = text_at(b + 560)
+    Os.GetDiskFreeSpaceExW(r, b, b + 8, b + 16)
+    let (free_b, total) = (get64(b, 0), get64(b, 8))
+    "$root $label\t$kind\t$fs\t${size_text(sub(total, free_b))}\t${size_text(free_b)}\t${size_text(total)}\t${share_bar(sub(total, free_b), total)}\t$root"
+}
+
+// The activity log: one line per finished operation, kept on this computer only.
+
+priv fn log_path() -> str needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } { "${data_dir()}\\activity.log" }
+
+pub fn log_line(text: str) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if !load_settings().keep_log { return }
+    std.sys.Fs.make_dir_all(data_dir()) catch { std.sys.IoError { .. } => return }
+    let w = wide(long_path(log_path()))
+    defer free(w)
+    let f = Os.CreateFileW(w, 4, 3, 0, 4, 0x80, 0)
+    if f == std.u64.MAX { return }
+    defer Os.CloseHandle(f)
+    let now = zalloc(8)
+    defer free(now)
+    Os.GetSystemTimeAsFileTime(now)
+    let _ = write_text_to(f, "${stamp_text(get64(now, 0))}\t$text\r\n")
+}
+
+/// Writes UTF-8 text to an open file.
+pub fn write_text_to(f: u64, text: str) -> bool needs { Native, std.Unsafe } {
+    let p = zalloc(text.len() + 4)
+    defer free(p)
+    for i in 0..text.len() { std.ffi.MutPtr.from_raw<u8>(p).write_at(i, text.byte(i)) }
+    let n = zalloc(4)
+    defer free(n)
+    lo(Os.WriteFile(f, p, text.len(), n, 0)) != 0
+}
+
+priv fn job_log(j: Job) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if stat_path(log_path()) is .None {
+        note(j, "Nothing has been recorded yet")
+        return
+    }
+    let text = std.sys.Fs.read_text(log_path()) catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+        note(j, "The activity history could not be read")
+        return
+    } }
+    let lines = text.lines()
+    lines.reverse()
+    let n = lines.len()
+    emit(j, move lines)
+    note(j, if n == 0 { "Nothing has been recorded yet" } else { "${many(n, "operation")}, newest first" })
+}

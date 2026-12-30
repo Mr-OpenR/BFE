@@ -1,0 +1,365 @@
+/// File operations. Windows does the work, so its prompts, undo, permissions and elevation apply.
+///
+/// Paths about to be changed stay as the UTF-16 the shell returned. Converting them to `str`
+/// and back could damage a name that is not valid Unicode.
+namespace bfe
+
+const FROM_FOLDER: u64 = 0
+const FROM_SELECTION: u64 = 1
+const MASK_SHIFT: u64 = 0x1000_0000
+
+/// Runs a named verb from the shell's own context menu for the selection or the folder.
+priv fn menu_verb(h: u64, scope: u64, name: str, mask: u64) -> bool needs { Native, std.Unsafe } {
+    let view = view_as(h, IID_SHELL_VIEW)
+    defer release(view)
+    let g = guid(IID_CONTEXT_MENU)
+    defer free(g)
+    let out = zalloc(8)
+    defer free(out)
+    if view == 0 || !hr_ok(com4(view, 15, scope, g, out)) { return false }
+    let menu = get64(out, 0)
+    defer release(menu)
+    let pop = Os.CreatePopupMenu()
+    defer Os.DestroyMenu(pop)
+    com6(menu, 3, pop, 0, 1, 0x7FFF, 0)
+    let v = zalloc(name.len() + 1)
+    defer free(v)
+    for i in 0..name.len() { std.ffi.MutPtr.from_raw<u8>(v).write_at(i, name.byte(i)) }
+    let ci = zalloc(56)
+    defer free(ci)
+    put32(ci, 0, 56)
+    put32(ci, 4, mask)
+    put64(ci, 8, h)
+    put64(ci, 16, v)
+    put32(ci, 40, 1)
+    hr_ok(com2(menu, 4, ci))
+}
+
+pub fn verb(h: u64, name: str) needs { Native, std.Unsafe } {
+    if selected_count(h) == 0 { return }
+    if !menu_verb(h, FROM_SELECTION, name, 0) { say(h, "Windows could not $name the selection") }
+}
+pub const VIEW_UNDO: u64 = 0x701B
+pub const VIEW_REDO: u64 = 0x7020
+/// Sends the file view one of its own commands. Undo and redo have no verb; these are the numbers
+/// that Ctrl+Z and Ctrl+Y have in the accelerator table of shell32.dll.
+pub fn view_command(h: u64, id: u64) needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_SHELL_VIEW)
+    defer release(v)
+    let w = com_out(v, 3)
+    if w != 0 { let _ = Os.PostMessageW(w, 0x111, id, 0) }
+}
+pub fn folder_verb(h: u64, name: str) needs { Native, std.Unsafe } {
+    if !menu_verb(h, FROM_FOLDER, name, 0) { say(h, "There is nothing to $name here") }
+}
+/// Deletes through the shell, which asks first when it is permanent or Windows is set to ask.
+pub fn delete_selected(h: u64, forever: bool) needs { Native, std.Unsafe } {
+    if selected_count(h) == 0 { return }
+    note_deleted(h, if forever { [] } else { selected_paths(h) })
+    let _ = menu_verb(h, FROM_SELECTION, "delete", if forever { MASK_SHIFT } else { 0 })
+}
+
+pub fn selected_count(h: u64) -> u64 needs { Native, std.Unsafe } { count_items(h, 1) }
+pub fn count_items(h: u64, scope: u64) -> u64 needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_FOLDER_VIEW)
+    defer release(v)
+    let n = zalloc(4)
+    defer free(n)
+    if v == 0 || !hr_ok(com3(v, 7, scope, n)) { return 0 }
+    get32(n, 0)
+}
+
+/// The selected items as an `IShellItemArray`, or 0. The caller releases it.
+pub fn selection(h: u64) -> u64 needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_FOLDER_VIEW)
+    defer release(v)
+    let out = zalloc(8)
+    defer free(out)
+    if v == 0 || !hr_ok(com3(v, 32, 0, out)) { return 0 }
+    get64(out, 0)
+}
+pub fn array_len(arr: u64) -> u64 needs { Native, std.Unsafe } {
+    let n = zalloc(4)
+    defer free(n)
+    if arr == 0 || !hr_ok(com2(arr, 7, n)) { return 0 }
+    get32(n, 0)
+}
+pub fn array_item(arr: u64, i: u64) -> u64 needs { Native, std.Unsafe } {
+    let out = zalloc(8)
+    defer free(out)
+    if !hr_ok(com3(arr, 8, i, out)) { return 0 }
+    get64(out, 0)
+}
+
+/// File-system paths of the selection, as shell-allocated UTF-16. Virtual items are left out.
+pub fn selected_raw(h: u64) -> Vec<u64> needs { Native, std.Unsafe } {
+    let arr = selection(h)
+    defer release(arr)
+    let out = zalloc(8)
+    defer free(out)
+    let paths: Vec<u64> = []
+    for i in 0..array_len(arr) {
+        let item = array_item(arr, i)
+        if item != 0 && hr_ok(com3(item, 5, NAME_FILESYSTEM, out)) { paths.push(get64(out, 0)) }
+        release(item)
+    }
+    paths
+}
+
+pub fn rename(h: u64) needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_FOLDER_VIEW)
+    defer release(v)
+    if v != 0 && selected_count(h) > 0 { let _ = com1(v, 41) }
+}
+
+pub fn show_properties(h: u64) needs { Native, std.Unsafe } {
+    if selected_count(h) > 0 { return verb(h, "properties") }
+    let ok = shell_run(h, "properties", 0, "", "", current_pidl(h))
+    if !ok { say(h, "This location has no properties") }
+}
+
+/// `ShellExecuteEx` on a file name, or on an ID list when `file` is 0.
+pub fn shell_run(h: u64, action: str, file: u64, args: str, dir: str, pidl: u64) -> bool needs { Native, std.Unsafe } {
+    let s = zalloc(112)
+    let a = wide(action)
+    let p = wide(args)
+    let d = wide(dir)
+    put32(s, 0, 112)
+    put32(s, 4, if file == 0 { 0x40C } else { 0x400 })
+    put64(s, 8, h)
+    if action.len() > 0 { put64(s, 16, a) }
+    put64(s, 24, file)
+    if args.len() > 0 { put64(s, 32, p) }
+    if dir.len() > 0 { put64(s, 40, d) }
+    put32(s, 48, 1)
+    put64(s, 64, pidl)
+    let ok = lo(Os.ShellExecuteExW(s)) != 0
+    free(s)
+    free(a)
+    free(p)
+    free(d)
+    ok
+}
+
+pub fn system_dir() -> str needs { std.sys.Env } { "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32" }
+pub fn open_terminal(h: u64) needs { Native, std.Unsafe, std.sys.Env } {
+    let dir = pidl_name(current_pidl(h), NAME_FILESYSTEM)
+    if dir.len() == 0 { return say(h, "A terminal needs a folder on disk") }
+    // Full paths: a bare name would first be looked for in the folder being opened.
+    for exe in ["${std.sys.Env.var("LOCALAPPDATA") ?? "C:"}\\Microsoft\\WindowsApps\\wt.exe", "${system_dir()}\\WindowsPowerShell\\v1.0\\powershell.exe"] {
+        let w = wide(exe)
+        defer free(w)
+        // Windows Terminal ignores the working directory unless `-d` names it.
+        if shell_run(h, "", w, if exe.ends_with("wt.exe") { "-d ." } else { "" }, dir, 0) { return }
+    }
+    say(h, "No terminal could be started")
+}
+pub fn open_in_explorer(h: u64) needs { Native, std.Unsafe } {
+    if !shell_run(h, "explore", 0, "", "", current_pidl(h)) { say(h, "Windows Explorer could not open this location") }
+}
+
+pub fn select_items(h: u64, invert: bool) needs { Native, std.Unsafe } {
+    // Focus first: activating a view with nothing selected selects its first item.
+    focus_view(h)
+    let v = view_as(h, IID_FOLDER_VIEW)
+    defer release(v)
+    if v == 0 { return }
+    let pidl = zalloc(8)
+    defer free(pidl)
+    let state = zalloc(4)
+    defer free(state)
+    com2(v, 39, 0)
+    for i in 0..count_items(h, 2) {
+        let on = true
+        if invert && hr_ok(com3(v, 6, i, pidl)) {
+            put32(state, 0, 0)
+            com3(v, 33, get64(pidl, 0), state)
+            Os.CoTaskMemFree(get64(pidl, 0))
+            on = (get32(state, 0) & 1) == 0
+        }
+        com3(v, 15, i, if on { 1 } else { 0 })
+    }
+    let _ = com2(v, 39, 1)
+}
+
+pub fn copy_paths(h: u64) needs { Native, std.Unsafe } {
+    let raw = selected_raw(h)
+    let text = ""
+    for p in raw {
+        if text.len() > 0 { text.push("\r\n") }
+        text.push("\"${text_at(p)}\"")
+        Os.CoTaskMemFree(p)
+    }
+    if text.len() == 0 { text = current_path(h) }
+    if set_clipboard(h, text) { say(h, "Copied ${std.num.max(raw.len(), 1)} path(s)") } else { say(h, "The clipboard is in use by another program") }
+}
+pub fn set_clipboard(h: u64, text: str) -> bool needs { Native, std.Unsafe } {
+    if lo(Os.OpenClipboard(h)) == 0 { return false }
+    Os.EmptyClipboard()
+    let w = wide(text)
+    let n: u64 = 0
+    while get16(w, n) != 0 { n += 2 }
+    let g = Os.GlobalAlloc(2, n + 2)
+    let p = Os.GlobalLock(g)
+    for i in 0..(n / 2 + 1) { put16(p, i * 2, get16(w, i * 2)) }
+    Os.GlobalUnlock(g)
+    free(w)
+    // The clipboard owns `g` from here on.
+    let ok = Os.SetClipboardData(13, g) != 0
+    Os.CloseClipboard()
+    ok
+}
+
+/// `base`, or `base (2)` and up, whichever does not exist yet in `dir`.
+priv fn unused_name(dir: str, base: str, ext: str) -> str needs { Native, std.Unsafe } {
+    for i in 1..10_000 {
+        let name = if i == 1 { "$base$ext" } else { "$base ($i)$ext" }
+        let pidl = parse_pidl("$dir\\$name")
+        if pidl == 0 { return name }
+        Os.CoTaskMemFree(pidl)
+    }
+    "$base$ext"
+}
+
+/// Creates a folder or text file here, then starts renaming it.
+pub fn new_item(h: u64, folder: bool) needs { Native, std.Unsafe } {
+    let dir = pidl_name(current_pidl(h), NAME_FILESYSTEM)
+    if dir.len() == 0 { return say(h, "Nothing can be created in this location") }
+    let name = if folder { unused_name(dir, "New folder", "") } else { unused_name(dir, "New text document", ".txt") }
+    let op = create(CLSID_FILE_OP, IID_FILE_OP)
+    let here = item_from_pidl(current_pidl(h))
+    let w = wide(name)
+    defer free(w)
+    if op != 0 && here != 0 {
+        com2(op, 5, 0x2000_0040)
+        com2(op, 9, h)
+        com6(op, 20, here, if folder { 0x10 } else { 0x80 }, w, 0, 0)
+        let hr = com1(op, 21)
+        if hr_ok(hr) {
+            let made = parse_pidl("$dir\\$name")
+            std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+                a.ui.rename_pidl = made
+                a.ui.pick_only = false
+                a.ui.rename_tries = 0
+            }
+            clear_selection(h)
+            Os.SetTimer(h, T_RENAME, 60, 0)
+        } else {
+            say(h, "Could not create $name: ${error_text(hr)}")
+        }
+    }
+    release(op)
+    release(here)
+}
+
+/// `try_rename` counts selected items, so an earlier selection must not look like success.
+priv fn clear_selection(h: u64) needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_SHELL_VIEW)
+    defer release(v)
+    if v != 0 { let _ = com3(v, 14, 0, 4) }
+}
+
+/// The view learns of a new file a moment after it exists, so retry until the item is selected.
+pub fn try_rename(h: u64) needs { Native, std.Unsafe } {
+    let u = ui(h)
+    let v = view_as(h, IID_SHELL_VIEW)
+    let done = u.rename_pidl == 0 || v == 0 || u.rename_tries > 20
+    if !done { com3(v, 14, Os.ILFindLastID(u.rename_pidl), if u.pick_only { 0x1D } else { 0x1F }) }
+    release(v)
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.rename_tries += 1 }
+    if done || selected_count(h) == 1 {
+        Os.KillTimer(h, T_RENAME)
+        if u.rename_pidl != 0 { Os.CoTaskMemFree(u.rename_pidl) }
+        std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.rename_pidl = 0 }
+    }
+}
+
+/// Opens `dir` in a new tab and selects `name` in it.
+pub fn reveal(h: u64, dir: str, name: str) needs { Native, std.Unsafe } {
+    let made = parse_pidl(join(dir, name))
+    open_tab(h, dir)
+    if made == 0 { return }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.ui.rename_pidl = made
+        a.ui.pick_only = true
+        a.ui.rename_tries = 0
+    }
+    Os.SetTimer(h, T_RENAME, 120, 0)
+}
+/// Goes from a search result to the folder that holds it.
+pub fn open_location(h: u64) needs { Native, std.Unsafe } {
+    let paths = selected_paths(h)
+    if paths.len() == 0 { return say(h, "Select a file first") }
+    reveal(h, parent_dir(paths[0]), base_name(paths[0]))
+}
+
+/// Copies the selection beside itself on a worker thread, so a large copy never blocks the window.
+pub fn duplicate(h: u64) needs { Native, std.Unsafe } {
+    let dir = pidl_name(current_pidl(h), NAME_FILESYSTEM)
+    let raw = selected_raw(h)
+    if raw.len() == 0 || dir.len() == 0 { return say(h, "Select files or folders on disk to duplicate") }
+    let job = zalloc(24 + raw.len() * 8)
+    put64(job, 0, h)
+    put64(job, 8, wide(dir))
+    put64(job, 16, raw.len())
+    for i in 0..raw.len() { put64(job, 24 + i * 8, raw[i]) }
+    if lo(Os.SHCreateThread(Os.copy_thread_ptr().raw(), job, KEEP_PROCESS, 0)) == 0 { say(h, "Could not start copying") }
+}
+
+pub fn item_from_path(path: str) -> u64 needs { Native, std.Unsafe } {
+    let w = wide(path)
+    defer free(w)
+    item_from_wide(w)
+}
+priv fn item_from_wide(w: u64) -> u64 needs { Native, std.Unsafe } {
+    let g = guid(IID_ITEM)
+    defer free(g)
+    let out = zalloc(8)
+    defer free(out)
+    if !hr_ok(Os.SHCreateItemFromParsingName(w, 0, g, out)) { return 0 }
+    get64(out, 0)
+}
+
+/// CTF_PROCESS_REF: closing BFE's window waits for this thread. See `finish_shell_work`.
+pub const KEEP_PROCESS: u64 = 4
+
+@c_fn("bfe_copy_thread")
+pub fn copy_thread(job: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        Os.OleInitialize(0)
+        let op = create(CLSID_FILE_OP, IID_FILE_OP)
+        let dest = item_from_wide(get64(job, 8))
+        if op != 0 && dest != 0 {
+            // Undoable, and a name collision makes "name - Copy" instead of asking.
+            com2(op, 5, 0x2000_0048)
+            for i in 0..get64(job, 16) {
+                let src = item_from_wide(get64(job, 24 + i * 8))
+                if src != 0 { com5(op, 16, src, dest, 0, 0) }
+                release(src)
+            }
+            com1(op, 21)
+        } else { tell(0, "Windows could not start copying to this folder.", 0x30) }
+        release(op)
+        release(dest)
+        for i in 0..get64(job, 16) { Os.CoTaskMemFree(get64(job, 24 + i * 8)) }
+        free(get64(job, 8))
+        free(job)
+        Os.OleUninitialize()
+        0
+    } }
+}
+
+/// Another BFE window, in its own process.
+pub fn new_window(h: u64) needs { Native, std.Unsafe } {
+    let w = wide(exe_path())
+    defer free(w)
+    if !shell_run(h, "", w, "--window \"${current_path(h)}\"", "", 0) { say(h, "Windows could not open another window") }
+}
+
+/// Shows or hides hidden items. This is the Windows-wide Explorer setting, as in Explorer itself.
+pub fn toggle_hidden(h: u64) needs { Native, std.Unsafe } {
+    let on = shell_flag("hidden")
+    set_shell_flag("hidden", !on)
+    refresh(h)
+    say(h, if on { "Hidden items are hidden" } else { "Hidden items are shown" })
+}

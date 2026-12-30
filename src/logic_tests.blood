@@ -1,0 +1,99 @@
+/// Unit tests for the rules that need no window: names, archives, searches, settings, dates.
+namespace bfe
+
+test "split_ext keeps dot files whole" {
+    assert split_ext("report.final.pdf") == ("report.final", ".pdf")
+    assert split_ext(".gitignore") == (".gitignore", "")
+    assert split_ext("README") == ("README", "")
+}
+
+test "paths split and rejoin, also at a drive root" {
+    assert base_name("C:\\a\\b.txt") == "b.txt"
+    assert parent_dir("C:\\a\\b.txt") == "C:\\a"
+    assert home_of("C:\\b.txt") == "C:\\"
+    assert home_of("\\\\server\\share\\b.txt") == "\\\\server\\share"
+}
+
+test "valid_name refuses what Windows cannot store" {
+    for ok in ["a.txt", "ملف.txt", "com10", "console.log", ".hidden"] { assert valid_name(ok) }
+    for bad in ["", "a/b", "a\\b", "a:b", "a*", "a?", "end.", "end ", "CON", "nul.txt", "Com1.log", "lpt9", "a\tb"] { assert !valid_name(bad) }
+}
+
+test "safe_entry keeps archive entries inside the destination" {
+    assert safe_entry("dir/./file.txt") == .Some("dir\\file.txt")
+    assert safe_entry("dir\\file.txt") == .Some("dir\\file.txt")
+    for bad in ["../x", "a/../../x", "/etc/x", "\\\\server\\x", "C:/x", "a/nul", "x.txt:stream", "", "."] { assert safe_entry(bad) is .None }
+}
+
+test "archive_stem drops double extensions" {
+    assert archive_stem("a.tar.gz") == "a"
+    assert archive_stem("b.zip") == "b"
+}
+
+test "new_name replaces with groups and numbers, and keeps the extension" {
+    let p = regex.pike_unicode("(\\w+) (\\d+)") catch { _ => {
+        assert false
+        return
+    } }
+    let w = p.work()
+    assert new_name(p, mut w, "photo 12.jpg", false, "${"$"}2-${"$"}1 {n}", 7) == .Some("12-photo 7.jpg")
+    assert new_name(p, mut w, "other.jpg", false, "x", 1) is .None
+}
+
+test "search addresses survive a round trip" {
+    let a = search_address("size:>1MB & \"مرحبا\" 100%", "C:\\My files")
+    assert search_parts(a) == .Some(("size:>1MB & \"مرحبا\" 100%", "C:\\My files"))
+    assert search_parts("C:\\folder") is .None
+    assert search_parts("search-ms:query=%zz%") == .Some(("%zz%", ""))
+}
+
+test "search history keeps the newest 20 without repeats" {
+    let list: Vec<str> = []
+    for i in 0..25 { remember(mut list, "q$i") }
+    remember(mut list, "q10")
+    assert list.len() == 20 && list[19] == "q10"
+    let n: u64 = 0
+    for s in list { if s == "q10" { n += 1 } }
+    assert n == 1
+}
+
+test "settings from an older version load with defaults, damaged ones do not" {
+    let Option.Some(s) = decode_settings("{\"theme\":\"dark\",\"gone_in_new_version\":1}") else { assert false }
+    assert s.theme == "dark" && s.keep_log && s.toolbar.len() > 5
+    assert decode_settings("{ broken") is .None
+    let Option.Some(again) = decode_settings(std.json.encode(s)) else { assert false }
+    assert again.theme == "dark"
+}
+
+test "text for times and shares" {
+    assert duration_text(59) == "59 s"
+    assert duration_text(61) == "1 min 1 s"
+    assert duration_text(7260) == "2 h 1 min"
+    assert share_bar(1, 0) == ""
+    assert share_bar(50, 100).starts_with("50%")
+}
+
+test "every command has its own number and shortcut" {
+    for i in 0..COMMANDS.len() {
+        for k in 0..i {
+            assert COMMANDS[i].id != COMMANDS[k].id
+            assert COMMANDS[i].key == 0 || COMMANDS[i].key != COMMANDS[k].key
+        }
+    }
+    for id in default_toolbar() { assert fits_toolbar(id) }
+}
+
+test "the licence text is found at the end of the program, and nothing else is" {
+    let whole = std.bytes.of_str("MZprogramHELLO00000005BFELICN1")
+    let Option.Some((from, to)) = licence_range(whole) else { assert false }
+    assert from == 9 && to == 14
+    assert licence_range(std.bytes.of_str("MZprogram")) is .None
+    assert licence_range(std.bytes.of_str("HELLO99999999BFELICN1")) is .None
+    assert licence_range(std.bytes.of_str("HELLO0000000xBFELICN1")) is .None
+}
+
+test "small text helpers keep paths and counts right" {
+    assert bare("E:\\") == "E:" && bare("C:\\a") == "C:\\a" && bare("") == ""
+    assert is_absolute("C:\\a") && is_absolute("\\\\server\\share") && !is_absolute("a\\b") && !is_absolute("") && !is_absolute("C:a")
+    assert many(1, "file") == "1 file" && many(0, "file") == "0 files" && many(21, "file") == "21 files"
+}

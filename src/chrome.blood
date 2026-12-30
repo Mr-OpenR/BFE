@@ -1,0 +1,747 @@
+/// The window around the file view: buttons, breadcrumbs, panes, status bar and theme.
+///
+/// Buttons are real BUTTON controls drawn through NM_CUSTOMDRAW, so the keyboard and screen
+/// readers see ordinary named buttons.
+namespace bfe
+
+/// Colours are Win32 COLORREFs: 0x00BBGGRR.
+@derive(Copy)
+pub struct Theme { bg: u64, bar: u64, field: u64, text: u64, dim: u64, hover: u64, press: u64, accent: u64, line: u64 }
+const LIGHT: Theme = Theme { bg: 0xF3F3F3, bar: 0xFFFFFF, field: 0xFBFBFB, text: 0x1B1B1B, dim: 0x5F5F5F, hover: 0xE9E9E9, press: 0xDDDDDD, accent: 0xB8671A, line: 0xE0E0E0 }
+const DARK: Theme = Theme { bg: 0x202020, bar: 0x191919, field: 0x2D2D2D, text: 0xFFFFFF, dim: 0xB0B0B0, hover: 0x3A3A3A, press: 0x474747, accent: 0xFFC24C, line: 0x3A3A3A }
+pub fn colors(u: Ui) -> Theme { if u.dark { DARK } else { LIGHT } }
+
+const NAV: [u64; 6] = [C_BACK, C_FORWARD, C_HISTORY, C_UP, C_REFRESH, C_HOME]
+const TAB_MAX: u64 = 240
+const SEARCH_W: u64 = 260
+const DRAG_TREE: u64 = 1
+const DRAG_PREVIEW: u64 = 2
+
+/// Where each part of the window goes.
+@derive(Copy)
+pub struct Zones { tabs: Rect, nav: Rect, addr: Rect, search: Rect, tools: Rect, tree: Rect, view: Rect, preview: Rect, status: Rect }
+
+pub fn zones(h: u64) -> Zones needs { Native, std.Unsafe } {
+    let u = ui(h)
+    let (tree_on, prev_on, stat_on, compact, tree_w, prev_w): (bool, bool, bool, bool, u64, u64) = std.hot.with_box<App, (bool, bool, bool, bool, u64, u64)>(app_box(h)) { a =>
+        (a.set.show_tree, a.set.show_preview, a.set.show_status, a.set.compact, a.set.tree_width, a.set.preview_width)
+    }
+    let c = client(h)
+    let row = px(u, if compact { 34 } else { 42 })
+    let tab_h = px(u, if compact { 32 } else { 38 })
+    let g = px(u, 6)
+    let stat_h = if stat_on { px(u, 26) } else { 0 }
+    let top = tab_h + row * 2
+    let body = sub(c.h, top + stat_h)
+    let tw = if tree_on { std.num.min(px(u, tree_w), c.w / 2) } else { 0 }
+    let pw = if prev_on { std.num.min(px(u, prev_w), c.w / 2) } else { 0 }
+    let left = if tree_on { tw + px(u, 4) } else { 0 }
+    let right = if prev_on { pw + px(u, 4) } else { 0 }
+    let nav_w = px(u, 38) * 6 + g
+    let sw = std.num.min(px(u, SEARCH_W), c.w / 4)
+    Zones {
+        tabs: Rect { x: 0, y: 0, w: c.w, h: tab_h }
+        nav: Rect { x: g, y: tab_h, w: nav_w, h: row }
+        addr: Rect { x: nav_w + g, y: tab_h + g / 2, w: sub(c.w, nav_w + sw + g * 3), h: row - g }
+        search: Rect { x: sub(c.w, sw + g), y: tab_h + g / 2, w: sw, h: row - g }
+        tools: Rect { x: g, y: tab_h + row, w: sub(c.w, g), h: row }
+        tree: Rect { x: 0, y: top, w: tw, h: body }
+        view: Rect { x: left, y: top, w: sub(c.w, left + right), h: body }
+        preview: Rect { x: sub(c.w, pw), y: top, w: pw, h: body }
+        status: Rect { x: 0, y: sub(c.h, stat_h), w: c.w, h: stat_h }
+    }
+}
+
+/// Creates or updates the button for command `id`.
+priv fn button(h: u64, id: u64, text: str, r: Rect) needs { Native, std.Unsafe } {
+    let b = Os.GetDlgItem(h, id)
+    if b == 0 {
+        b = child(h, "BUTTON", text, 0x1001_0000, id)
+        add_tip(h, b)
+    } else {
+        set_text(b, text)
+        Os.ShowWindow(b, 5)
+    }
+    place(b, r)
+    Os.InvalidateRect(b, 0, 0)
+}
+/// The navigation row already has a button for its commands, and each command has one button.
+pub fn fits_toolbar(id: u64) -> bool {
+    for n in NAV { if n == id { return false } }
+    id != C_NEW_TAB && command(id).name.len() > 0
+}
+
+/// Recreates the buttons after the toolbar's list of commands changed.
+pub fn rebuild_tools(h: u64) needs { Native, std.Unsafe } {
+    for c in COMMANDS {
+        let b = Os.GetDlgItem(h, c.id)
+        if b != 0 { Os.DestroyWindow(b) }
+    }
+    layout(h)
+    rebuild_bar(h)
+}
+/// Removes leftover indexed buttons from `id` up.
+priv fn drop_buttons(h: u64, id: u64) needs { Native } {
+    let i = id
+    while Os.GetDlgItem(h, i) != 0 {
+        Os.DestroyWindow(Os.GetDlgItem(h, i))
+        i += 1
+    }
+}
+
+/// Gives a button a tooltip whose text is asked for when it shows.
+priv fn add_tip(h: u64, b: u64) needs { Native, std.Unsafe } {
+    let tip = ui(h).tip
+    if tip == 0 { return }
+    let t = zalloc(72)
+    defer free(t)
+    put32(t, 0, 72)
+    put32(t, 4, 0x11)
+    put64(t, 8, h)
+    put64(t, 16, b)
+    put64(t, 48, std.u64.MAX)
+    let _ = Os.SendMessageW(tip, 0x432, 0, t)
+}
+/// TTN_GETDISPINFOW: the button's name and shortcut, or a tab's full location.
+pub fn tip_text(h: u64, nm: u64) needs { Native, std.Unsafe } {
+    let b = get64(nm, 8)
+    let id = lo(Os.GetWindowLongPtrW(b, neg(12)))
+    let text = window_text(b)
+    if id >= C_TAB && id < C_TAB_CLOSE { text = std.hot.with_box<App, str>(app_box(h)) { a => if id - C_TAB < a.tabs.len() { a.tabs[id - C_TAB].path.clone() } else { "" } } }
+    let key = if id < C_TAB { shortcut_text(h, id) } else { "" }
+    if key.len() > 0 { text.push(" ($key)") }
+    let w = wide(text)
+    defer free(w)
+    for i in 0..79 {
+        put16(nm, 32 + i * 2, get16(w, i * 2))
+        if get16(w, i * 2) == 0 { break }
+    }
+    put16(nm, 190, 0)
+    put64(nm, 24, nm + 32)
+}
+
+priv fn edit_box(h: u64, hint: str, style: u64) -> u64 needs { Native, std.Unsafe } {
+    let e = child(h, "EDIT", "", 0x0001_0080 | style, 0)
+    let t = wide(hint)
+    defer free(t)
+    Os.SendMessageW(e, 0x1501, 1, t)
+    e
+}
+
+pub fn create_chrome(h: u64) needs { Native, std.Unsafe, std.sys.Env } {
+    let tips = wide("tooltips_class32")
+    defer free(tips)
+    let tip = Os.CreateWindowExW(8, tips, 0, 0x8000_0003, 0, 0, 0, 0, h, 0, 0, 0)
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.tip = tip }
+    let addr = edit_box(h, "Type a path", 0)
+    let search = edit_box(h, "Search this folder", 0x1000_0000)
+    let preview = child(h, "BfePane", "", 0x0200_0000, 0)
+    let status = child(h, "STATIC", "", 0x0000_4280, 0)
+    let tree_host = child(h, "BfePane", "", 0x0200_0000, 0)
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.ui.addr = addr
+        a.ui.search = search
+        a.ui.preview = preview
+        a.ui.status = status
+        a.ui.tree_host = tree_host
+    }
+    create_tree(h)
+}
+
+const TREE_ROOTS: [str; 4] = [
+    "shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}",
+    "shell:MyComputerFolder",
+    "shell:NetworkPlacesFolder",
+    "shell:RecycleBinFolder",
+]
+
+/// The navigation pane: the shell's own namespace tree, with its menus and drag and drop.
+priv fn create_tree(h: u64) needs { Native, std.Unsafe, std.sys.Env } {
+    let u = ui(h)
+    let tree = create(CLSID_TREE, IID_TREE)
+    if tree == 0 { return }
+    let rc = zalloc(16)
+    defer free(rc)
+    put_rect(rc, Rect { w: 200, h: 400 })
+    // Expandos, full-row select, selection always shown, even height, rich tooltips, tab stop.
+    com4(tree, 3, u.tree_host, rc, 0x0012_44C9)
+    let miss = Os.notimpl_ptr().raw()
+    let methods: Vec<u64> = [Os.tree_click_ptr().raw()]
+    for _ in 1..18 { methods.push(miss) }
+    let cookie = zalloc(8)
+    defer free(cookie)
+    com3(tree, 4, make_sink(h, 0, methods), cookie)
+    let roots: Vec<str> = [TREE_ROOTS[0].clone()]
+    // OneDrive sets these for each signed-in account.
+    for v in ["OneDriveConsumer", "OneDriveCommercial"] { if std.sys.Env.var(v) is .Some(dir) { roots.push(dir.clone()) } }
+    for i in 1..4 { roots.push(TREE_ROOTS[i].clone()) }
+    for name in roots {
+        let pidl = parse_pidl(name)
+        let item = item_from_pidl(pidl)
+        if item != 0 { com5(tree, 6, item, 0x20, if name.contains("679F85CB") || name.contains("MyComputer") { 2 } else { 0 }, 0) }
+        release(item)
+        Os.CoTaskMemFree(pidl)
+    }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.tree = tree }
+}
+
+@c_fn("bfe_tree_click")
+pub fn tree_click(this: u64, item: u64, hit: u64, kind: u64) -> u64 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Native } {
+        if (lo(hit) & 0x46) == 0 { return 1 }
+        let h = get64(this, 8)
+        if (lo(kind) & 3) == 2 { open_tab(h, item_name(item, NAME_PARSING)) } else if (lo(kind) & 3) == 1 { open_item(h, item) }
+        1
+    } } }
+}
+
+pub fn open_item(h: u64, item: u64) needs { Native, std.Unsafe } {
+    let out = zalloc(8)
+    defer free(out)
+    if item == 0 || !hr_ok(Os.SHGetIDListFromObject(item, out)) { return }
+    let pidl = get64(out, 0)
+    defer Os.CoTaskMemFree(pidl)
+    browse(h, pidl)
+}
+
+pub fn layout(h: u64) needs { Native, std.Unsafe } {
+    let u = ui(h)
+    if u.addr == 0 { return }
+    let z = zones(h)
+    layout_tabs(h, u, z)
+    let bw = px(u, 38)
+    for i in 0..6 { button(h, NAV[i], command(NAV[i]).name, Rect { x: z.nav.x + bw * i, y: z.nav.y + px(u, 3), w: px(u, 36), h: z.nav.h - px(u, 6) }) }
+    let x = z.tools.x
+    for id in settings(h).toolbar {
+        let c = command(id)
+        if !fits_toolbar(id) { continue }
+        let w = if c.glyph == 0 { text_width(h, u.font, c.name) + px(u, 24) } else { px(u, if id == C_M_NEW || id == C_M_VIEW || id == C_M_TOOLS { 84 } else { 38 }) }
+        button(h, id, command(id).name, Rect { x: x, y: z.tools.y + px(u, 3), w: w, h: z.tools.h - px(u, 6) })
+        x += w + px(u, 4)
+    }
+    let pad = px(u, 10)
+    let line = px(u, 20)
+    let mid = sub(z.search.h, line) / 2
+    place(u.addr, Rect { x: z.addr.x + pad, y: z.addr.y + mid, w: sub(z.addr.w, pad * 2), h: line })
+    place(u.search, Rect { x: z.search.x + pad, y: z.search.y + mid, w: sub(z.search.w, pad * 2), h: line })
+    layout_crumbs(h, u, z)
+    place(u.tree_host, z.tree)
+    Os.ShowWindow(u.tree_host, if z.tree.w > 0 { 5 } else { 0 })
+    let wnd = object_window(u.tree)
+    if wnd != 0 { place(wnd, Rect { w: z.tree.w, h: z.tree.h }) }
+    let cur = current(h)
+    if cur.host != 0 {
+        place(cur.host, z.view)
+        let rc = zalloc(16)
+        defer free(rc)
+        put_rect(rc, Rect { w: z.view.w, h: z.view.h })
+        // A 16-byte RECT passed by value travels as a pointer to it.
+        com3(cur.eb, 5, 0, rc)
+    }
+    place(u.status, Rect { x: px(u, 12), y: z.status.y, w: sub(z.status.w, px(u, 24)), h: z.status.h })
+    Os.ShowWindow(u.status, if z.status.h > 0 { 5 } else { 0 })
+    layout_preview(h)
+    Os.InvalidateRect(h, 0, 0)
+}
+
+/// The HWND behind an object that implements `IOleWindow`, or 0.
+pub fn object_window(o: u64) -> u64 needs { Native, std.Unsafe } {
+    let w = qi(o, IID_OLE_WINDOW)
+    defer release(w)
+    com_out(w, 3)
+}
+
+priv fn layout_tabs(h: u64, u: Ui, z: Zones) needs { Native, std.Unsafe } {
+    let n = tab_count(h)
+    let plus = px(u, 34)
+    let w = std.num.min(px(u, TAB_MAX), sub(z.tabs.w, plus + px(u, 12)) / std.num.max(n, 1))
+    let y = px(u, 5)
+    let close = px(u, 22)
+    for i in 0..n {
+        let title = std.hot.with_box<App, str>(app_box(h)) { a => a.tabs[i].title.clone() }
+        let x = px(u, 6) + w * i
+        button(h, C_TAB + i, if title.len() > 0 { title.clone() } else { "Opening" }, Rect { x: x, y: y, w: sub(w, close + px(u, 6)), h: sub(z.tabs.h, y) })
+        button(h, C_TAB_CLOSE + i, "Close $title", Rect { x: x + sub(w, close + px(u, 6)), y: y, w: close, h: sub(z.tabs.h, y) })
+    }
+    drop_buttons(h, C_TAB + n)
+    drop_buttons(h, C_TAB_CLOSE + n)
+    button(h, C_NEW_TAB, "New tab", Rect { x: px(u, 6) + w * n, y: y, w: plus, h: sub(z.tabs.h, y + px(u, 2)) })
+}
+
+pub fn tab_under_cursor(h: u64) -> u64 needs { Native, std.Unsafe } {
+    let p = zalloc(8)
+    defer free(p)
+    Os.GetCursorPos(p)
+    Os.ScreenToClient(h, p)
+    let (x, y) = (int(get32(p, 0)), int(get32(p, 4)))
+    let r = zalloc(16)
+    defer free(r)
+    for i in 0..tab_count(h) {
+        let b = Os.GetDlgItem(h, C_TAB + i)
+        Os.GetWindowRect(b, r)
+        Os.ScreenToClient(h, r)
+        Os.ScreenToClient(h, r + 8)
+        if x >= int(get32(r, 0)) && x < int(get32(r, 8)) && y >= int(get32(r, 4)) && y < int(get32(r, 12)) { return i }
+    }
+    std.u64.MAX
+}
+
+/// Rebuilds everything that depends on the current folder.
+pub fn rebuild_bar(h: u64) needs { Native, std.Unsafe } {
+    if Os.GetFocus() != ui(h).search {
+        let query = if search_parts(current_path(h)) is .Some((q, _)) { q.clone() } else { "" }
+        if window_text(ui(h).search) != query { set_text(ui(h).search, query) }
+    }
+    let list: Vec<u64> = []
+    let walk = Os.ILClone(current_pidl(h))
+    while walk != 0 {
+        list.push(Os.ILClone(walk))
+        if lo(Os.ILRemoveLastID(walk)) == 0 || get16(walk, 0) == 0 { break }
+    }
+    if walk != 0 { Os.CoTaskMemFree(walk) }
+    list.reverse()
+    let old = std.hot.with_box_mut<App, Vec<u64>>(app_box(h)) { mut a => std.mem.replace(mut a.crumbs, move list) }
+    for p in old { Os.CoTaskMemFree(p) }
+    show_address(h, false)
+    let u = ui(h)
+    let z = zones(h)
+    layout_tabs(h, u, z)
+    layout_crumbs(h, u, z)
+    let cur = current(h)
+    Os.EnableWindow(Os.GetDlgItem(h, C_BACK), if cur.can_back { 1 } else { 0 })
+    Os.EnableWindow(Os.GetDlgItem(h, C_FORWARD), if cur.can_forward { 1 } else { 0 })
+    let title = std.hot.with_box<App, str>(app_box(h)) { a => if a.ui.active < a.tabs.len() { a.tabs[a.ui.active].title.clone() } else { "" } }
+    set_text(h, "$title - BFE")
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.sel_mark = 0 }
+    Os.InvalidateRect(h, 0, 0)
+}
+
+priv fn text_width(h: u64, font: u64, s: str) -> u64 needs { Native, std.Unsafe } {
+    let dc = Os.GetDC(h)
+    let was = Os.SelectObject(dc, font)
+    let t = wide(s)
+    let size = zalloc(8)
+    let n: u64 = 0
+    while get16(t, n * 2) != 0 { n += 1 }
+    Os.GetTextExtentPoint32W(dc, t, n, size)
+    let w = get32(size, 0)
+    Os.SelectObject(dc, was)
+    Os.ReleaseDC(h, dc)
+    free(t)
+    free(size)
+    w
+}
+
+/// Lays breadcrumbs out from the right, hiding outer folders that do not fit.
+priv fn layout_crumbs(h: u64, u: Ui, z: Zones) needs { Native, std.Unsafe } {
+    let crumbs = std.hot.with_box<App, Vec<u64>>(app_box(h)) { a => a.crumbs.clone() }
+    let names: Vec<str> = []
+    let widths: Vec<u64> = []
+    for p in crumbs {
+        let n = pidl_name(p, NAME_NORMAL)
+        widths.push(std.num.min(text_width(h, u.font, n) + px(u, 26), px(u, 220)))
+        names.push(move n)
+    }
+    let room = sub(z.addr.w, px(u, 40))
+    let first = names.len()
+    let used: u64 = 0
+    while first > 0 && (used + widths[first - 1] <= room || first == names.len()) {
+        first -= 1
+        used += widths[first]
+    }
+    let editing = (Os.GetWindowLongPtrW(u.addr, neg(16)) & 0x1000_0000) != 0
+    let x = z.addr.x + px(u, 4)
+    for i in 0..names.len() {
+        button(h, C_CRUMB + i, names[i], Rect { x: x, y: z.addr.y + px(u, 2), w: std.num.min(widths[i], room), h: sub(z.addr.h, px(u, 4)) })
+        if i >= first && !editing { x += widths[i] } else { Os.ShowWindow(Os.GetDlgItem(h, C_CRUMB + i), 0) }
+    }
+    drop_buttons(h, C_CRUMB + names.len())
+}
+
+pub fn open_crumb(h: u64, i: u64) needs { Native, std.Unsafe } {
+    let p = std.hot.with_box<App, u64>(app_box(h)) { a => if i < a.crumbs.len() { a.crumbs[i] } else { 0 } }
+    let own = Os.ILClone(p)
+    if own != 0 {
+        browse(h, own)
+        Os.CoTaskMemFree(own)
+    }
+}
+
+/// Swaps the breadcrumbs for an edit box holding the path, or back.
+pub fn show_address(h: u64, on: bool) needs { Native, std.Unsafe } {
+    let u = ui(h)
+    Os.ShowWindow(u.addr, if on { 5 } else { 0 })
+    layout_crumbs(h, u, zones(h))
+    if on {
+        set_text(u.addr, current_path(h))
+        Os.SetFocus(u.addr)
+        Os.SendMessageW(u.addr, 0xB1, 0, std.u64.MAX)
+    }
+    Os.InvalidateRect(h, 0, 0)
+}
+
+pub fn address_enter(h: u64) needs { Native, std.Unsafe } {
+    let text = window_text(ui(h).addr).trim().replace("\"", "")
+    show_address(h, false)
+    if text.len() > 0 { go_to(h, text) }
+    focus_view(h)
+}
+
+// Drawing
+
+priv fn fill(dc: u64, r: Rect, color: u64) needs { Native, std.Unsafe } {
+    let rc = zalloc(16)
+    put_rect(rc, r)
+    let b = Os.CreateSolidBrush(color)
+    Os.FillRect(dc, rc, b)
+    Os.DeleteObject(b)
+    free(rc)
+}
+priv fn round(dc: u64, r: Rect, color: u64, edge: u64, radius: u64) needs { Native } {
+    let b = Os.CreateSolidBrush(color)
+    let p = Os.CreatePen(0, 1, edge)
+    let was_b = Os.SelectObject(dc, b)
+    let was_p = Os.SelectObject(dc, p)
+    Os.RoundRect(dc, r.x, r.y, r.x + r.w, r.y + r.h, radius, radius)
+    Os.SelectObject(dc, was_b)
+    Os.SelectObject(dc, was_p)
+    Os.DeleteObject(b)
+    Os.DeleteObject(p)
+}
+/// `flags` are DrawText's; 0x8024 is one vertically centred line with an ellipsis.
+priv fn draw_text(dc: u64, font: u64, s: str, r: Rect, color: u64, flags: u64) needs { Native, std.Unsafe } {
+    let rc = zalloc(16)
+    put_rect(rc, r)
+    let t = wide(s)
+    let was = Os.SelectObject(dc, font)
+    Os.SetBkMode(dc, 1)
+    Os.SetTextColor(dc, color)
+    Os.DrawTextW(dc, t, std.u64.MAX, rc, flags | 0x800)
+    Os.SelectObject(dc, was)
+    free(t)
+    free(rc)
+}
+priv fn draw_glyph(dc: u64, u: Ui, code: u64, r: Rect, color: u64) needs { Native, std.Unsafe } {
+    let g = zalloc(4)
+    put16(g, 0, code)
+    draw_text(dc, u.icons, text_at(g), r, color, 0x25)
+    free(g)
+}
+
+pub fn draw_button(h: u64, nm: u64) -> u64 needs { Native, std.Unsafe } {
+    if get32(nm, 24) != 1 { return 0 }
+    let u = ui(h)
+    let t = colors(u)
+    let id = get64(nm, 8)
+    let state = get64(nm, 64)
+    let dc = get64(nm, 32)
+    let r = Rect { x: 0, y: 0, w: get32(nm, 48), h: get32(nm, 52) }
+    let is_tab = id >= C_TAB && id < C_CRUMB
+    let on = is_tab && (id - C_TAB) % (C_TAB_CLOSE - C_TAB) == u.active
+    let crumb = id >= C_CRUMB && id < C_MARK
+    let base = if is_tab || id == C_NEW_TAB { if on { t.bar } else { t.bg } } else if crumb { t.field } else { t.bar }
+    fill(dc, r, base)
+    if (state & 1) != 0 {
+        round(dc, r, t.press, t.press, px(u, 8))
+    } else if (state & 0x40) != 0 && !on {
+        round(dc, r, t.hover, t.hover, px(u, 8))
+    }
+    if (state & 0x10) != 0 && (state & 0x200) != 0 { round(dc, r, base, t.accent, px(u, 8)) }
+    let ink = if (state & 4) != 0 { t.dim } else { t.text }
+    let c = command(id)
+    if id >= C_TAB_CLOSE && id < C_CRUMB {
+        draw_glyph(dc, u, 0xE711, r, t.dim)
+    } else if crumb {
+        draw_text(dc, u.font, window_text(get64(nm, 0)), Rect { x: px(u, 6), y: 0, w: sub(r.w, px(u, 20)), h: r.h }, ink, 0x8024)
+        draw_glyph(dc, u, 0xE76C, Rect { x: sub(r.w, px(u, 14)), y: 0, w: px(u, 12), h: r.h }, t.dim)
+    } else if is_tab {
+        draw_text(dc, u.font, window_text(get64(nm, 0)), Rect { x: px(u, 12), y: 0, w: sub(r.w, px(u, 12)), h: r.h }, if on { t.text } else { t.dim }, 0x8024)
+        if on { fill(dc, Rect { x: 0, y: 0, w: r.w, h: px(u, 2) }, t.accent) }
+    } else if c.glyph == 0 {
+        draw_text(dc, u.font, c.name, r, ink, 0x8025)
+    } else if r.w > px(u, 60) {
+        draw_glyph(dc, u, c.glyph, Rect { x: px(u, 8), y: 0, w: px(u, 20), h: r.h }, ink)
+        draw_text(dc, u.font, c.name, Rect { x: px(u, 34), y: 0, w: sub(r.w, px(u, 34)), h: r.h }, ink, 0x8024)
+    } else {
+        draw_glyph(dc, u, c.glyph, r, ink)
+    }
+    4
+}
+
+pub fn edit_colors(h: u64, dc: u64, control: u64) -> u64 needs { Native } {
+    let u = ui(h)
+    let t = colors(u)
+    let bar = control == u.status
+    let back = if bar { t.bg } else { t.field }
+    Os.SetTextColor(dc, if bar { t.dim } else { t.text })
+    Os.SetBkColor(dc, back)
+    Os.SetDCBrushColor(dc, back)
+    Os.GetStockObject(18)
+}
+
+pub fn paint(h: u64) needs { Native, std.Unsafe } {
+    let ps = zalloc(72)
+    defer free(ps)
+    let screen = Os.BeginPaint(h, ps)
+    let c = client(h)
+    let dc = Os.CreateCompatibleDC(screen)
+    let bmp = Os.CreateCompatibleBitmap(screen, std.num.max(c.w, 1), std.num.max(c.h, 1))
+    let was = Os.SelectObject(dc, bmp)
+    let u = ui(h)
+    let t = colors(u)
+    let z = zones(h)
+    fill(dc, c, t.bar)
+    fill(dc, z.tabs, t.bg)
+    round(dc, z.addr, t.field, t.line, px(u, 8))
+    round(dc, z.search, t.field, t.line, px(u, 8))
+    fill(dc, Rect { x: 0, y: sub(z.view.y, 1), w: c.w, h: 1 }, t.line)
+    if z.preview.w > 0 { paint_preview(h, dc, z.preview) }
+    if z.status.h > 0 {
+        fill(dc, z.status, t.bg)
+    }
+    Os.BitBlt(screen, 0, 0, c.w, c.h, dc, 0, 0, 0x00CC_0020)
+    Os.SelectObject(dc, was)
+    Os.DeleteObject(bmp)
+    Os.DeleteDC(dc)
+    Os.EndPaint(h, ps)
+}
+
+// Theme
+
+/// Whether Windows apps are set to dark mode.
+priv fn system_dark() -> bool needs { Native, std.Unsafe } {
+    let k = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+    let v = wide("AppsUseLightTheme")
+    let out = zalloc(8)
+    let n = zalloc(4)
+    put32(n, 0, 4)
+    let got = lo(Os.RegGetValueW(0xFFFF_FFFF_8000_0001, k, v, 0x10, 0, out, n))
+    let dark = got == 0 && get32(out, 0) == 0
+    free(k)
+    free(v)
+    free(out)
+    free(n)
+    dark
+}
+pub fn is_dark(theme: str) -> bool needs { Native, std.Unsafe } {
+    theme == "dark" || (theme != "light" && system_dark())
+}
+
+/// Dark menus and shell views need uxtheme ordinals 104, 135 and 136, which Microsoft does not
+/// document. They are looked up at run time, so a Windows without them just stays light.
+pub fn allow_dark(dark: bool) needs { Native, std.Unsafe } {
+    let n = wide("uxtheme.dll")
+    defer free(n)
+    let m = Os.LoadLibraryExW(n, 0, 0x800)
+    let set_mode = Os.GetProcAddress(m, 135)
+    let flush = Os.GetProcAddress(m, 136)
+    if set_mode != 0 { Fp.f1(set_mode, if dark { 2 } else { 3 }) }
+    let reload = Os.GetProcAddress(m, 104)
+    if reload != 0 { Fp.f1(reload, 0) }
+    if flush != 0 { let _ = Fp.f1(flush, 0) }
+}
+
+pub fn make_font(dpi: u64, size: u64, name: str) -> u64 needs { Native, std.Unsafe } {
+    let n = wide(name)
+    defer free(n)
+    Os.CreateFontW(neg(size * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, n)
+}
+
+/// Colours a window's title bar. Windows 10 ignores the caption colour.
+pub fn title_bar(h: u64, dark: bool) needs { Native, std.Unsafe } {
+    let flag = zalloc(4)
+    defer free(flag)
+    put32(flag, 0, if dark { 1 } else { 0 })
+    Os.DwmSetWindowAttribute(h, 20, flag, 4)
+    put32(flag, 0, (if dark { DARK } else { LIGHT }).bg)
+    Os.DwmSetWindowAttribute(h, 35, flag, 4)
+}
+
+/// Applies the theme and the current DPI to every part of the window.
+pub fn retheme(h: u64) needs { Native, std.Unsafe } {
+    let dark = is_dark(settings(h).theme)
+    let old = ui(h)
+    allow_dark(dark)
+    let text = make_font(old.dpi, 14, "Segoe UI")
+    // Windows 10 has no Segoe Fluent Icons; Segoe MDL2 Assets shares its code points.
+    let fluent = std.hot.with_box<App, u64>(app_box(h)) { a => a.ui.dpi }
+    let icons = make_font(fluent, 16, if windows_11() { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" })
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.ui.dark = dark
+        a.ui.font = text
+        a.ui.icons = icons
+    }
+    title_bar(h, dark)
+    let theme = wide(if dark { "DarkMode_Explorer" } else { "Explorer" })
+    defer free(theme)
+    Os.SendMessageW(old.status, 0x30, text, 1)
+    for e in [old.addr, old.search] {
+        Os.SetWindowTheme(e, theme, 0)
+        Os.SendMessageW(e, 0x30, text, 1)
+    }
+    if old.tree != 0 {
+        com2(old.tree, 17, theme)
+        // The tree control ignores the theme's background, so it gets the colours directly.
+        let t = child_named(old.tree_host, "SysTreeView32")
+        let c = if dark { DARK } else { LIGHT }
+        Os.SetWindowTheme(t, theme, 0)
+        Os.SendMessageW(t, 0x111D, 0, c.bar)
+        let _ = Os.SendMessageW(t, 0x111E, 0, c.text)
+    }
+    if old.dark != dark { renew_views(h) }
+    if old.font != 0 { Os.DeleteObject(old.font) }
+    if old.icons != 0 { Os.DeleteObject(old.icons) }
+    layout(h)
+    refresh(h)
+    Os.RedrawWindow(h, 0, 0, 0x85)
+}
+
+/// The first window of class `cls` below `w`, or 0.
+priv fn child_named(w: u64, cls: str) -> u64 needs { Native, std.Unsafe } {
+    let c = Os.FindWindowExW(w, 0, 0, 0)
+    while c != 0 {
+        if class_name(c) == cls { return c }
+        let deeper = child_named(c, cls)
+        if deeper != 0 { return deeper }
+        c = Os.FindWindowExW(w, c, 0, 0)
+    }
+    0
+}
+
+priv fn windows_11() -> bool needs { Native, std.Unsafe } {
+    let k = wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+    let v = wide("CurrentBuildNumber")
+    let out = zalloc(64)
+    let n = zalloc(4)
+    put32(n, 0, 64)
+    Os.RegGetValueW(0xFFFF_FFFF_8000_0002, k, v, 2, 0, out, n)
+    let build = std.num.parse_u64(text_at(out)) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    free(k)
+    free(v)
+    free(out)
+    free(n)
+    build >= 22_000
+}
+
+pub fn next_theme(h: u64) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.set.theme = if a.set.theme == "system" { "light" } else if a.set.theme == "light" { "dark" } else { "system" }
+    }
+    say(h, "Theme: ${settings(h).theme}")
+    let _ = commit_settings(h)
+    let _ = Os.PostMessageW(h, WM_RETHEME, 0, 0)
+}
+
+// Panes and mouse
+
+pub fn toggle_tree(h: u64) needs { Native, std.Unsafe } {
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.set.show_tree = !a.set.show_tree }
+    layout(h)
+    let _ = Os.PostMessageW(h, WM_KEEP, 0, 0)
+}
+
+pub fn mouse_down(h: u64, x: u64, y: u64) -> u64 needs { Native, std.Unsafe } {
+    let z = zones(h)
+    if x >= z.addr.x && x < z.addr.x + z.addr.w && y >= z.addr.y && y < z.addr.y + z.addr.h {
+        show_address(h, true)
+        return 0
+    }
+    let which = splitter_at(z, x, y)
+    if which != 0 {
+        std.hot.with_box_mut<App, ()>(app_box(h)) { mut a => a.ui.drag = which }
+        Os.SetCapture(h)
+    }
+    0
+}
+priv fn splitter_at(z: Zones, x: u64, y: u64) -> u64 {
+    if y < z.view.y || y >= z.view.y + z.view.h { return 0 }
+    if z.tree.w > 0 && x >= z.tree.w && x < z.view.x { return DRAG_TREE }
+    if z.preview.w > 0 && x >= z.view.x + z.view.w && x < z.preview.x { return DRAG_PREVIEW }
+    0
+}
+pub fn mouse_move(h: u64, x16: i64) -> u64 needs { Native, std.Unsafe } {
+    let u = ui(h)
+    if u.drag == 0 { return 0 }
+    // Client x is a signed 16-bit value: left of the window reads as a large one.
+    let x: u64 = if x16 > 0x7FFF { 0 } else { x16.to_u64() }
+    let c = client(h)
+    let (lo_w, hi_w): (u64, u64) = (120, c.w * 96 / u.dpi / 2)
+    let w = (if u.drag == DRAG_TREE { x } else { sub(c.w, x) }) * 96 / u.dpi
+    let fit = std.num.max(std.num.min(w, hi_w), lo_w)
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        if u.drag == DRAG_TREE { a.set.tree_width = fit } else { a.set.preview_width = fit }
+    }
+    layout(h)
+    0
+}
+pub fn set_split_cursor(h: u64) -> bool needs { Native, std.Unsafe } {
+    let p = zalloc(8)
+    defer free(p)
+    Os.GetCursorPos(p)
+    Os.ScreenToClient(h, p)
+    let (x, y) = (get32(p, 0), get32(p, 4))
+    if splitter_at(zones(h), x, y) == 0 { return false }
+    Os.SetCursor(Os.LoadCursorW(0, 32_644))
+    true
+}
+
+// Menus
+
+/// Shows commands (0 is a separator) under the button for `anchor` and runs the choice.
+pub fn show_menu(h: u64, anchor: u64, ids: [u64]) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let entries: Vec<(u64, str)> = []
+    for id in ids {
+        if id >= C_VIEW && id < C_VIEW + 8 { entries.push((id, VIEWS[id - C_VIEW].name.clone())) } else {
+            let key = shortcut_text(h, id)
+            entries.push((id, if key.len() > 0 { "${command(id).name}\t$key" } else { command(id).name.clone() }))
+        }
+    }
+    let id = popup(h, anchor, entries)
+    if id != 0 { run_command(h, id) }
+}
+
+/// Tracks a menu under a button (by id) or any window and returns the chosen id, or 0.
+pub fn popup(h: u64, anchor: u64, entries: Vec<(u64, str)>) -> u64 needs { Native, std.Unsafe } {
+    let m = Os.CreatePopupMenu()
+    for e in entries {
+        if e.0 == 0 {
+            Os.AppendMenuW(m, 0x800, 0, 0)
+        } else {
+            let t = wide(e.1)
+            Os.AppendMenuW(m, 0, e.0, t)
+            free(t)
+        }
+    }
+    let r = zalloc(16)
+    Os.GetWindowRect(if anchor > 0xFFFF { anchor } else { Os.GetDlgItem(h, anchor) }, r)
+    let id = lo(Os.TrackPopupMenu(m, 0x100, get32(r, 0), get32(r, 12), 0, h, 0))
+    free(r)
+    Os.DestroyMenu(m)
+    id
+}
+
+pub fn show_bookmarks(h: u64) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let entries: Vec<(u64, str)> = [(C_BOOKMARK, "Bookmark this folder\tCtrl+B")]
+    let marks = settings(h).bookmarks.clone()
+    if marks.len() > 0 { entries.push((0, "")) }
+    for i in 0..marks.len() { entries.push((C_MARK + i, marks[i].name.clone())) }
+    let id = popup(h, C_M_MARKS, entries)
+    if id != 0 { run_command(h, id) }
+}
+pub fn open_bookmark(h: u64, i: u64) needs { Native, std.Unsafe } {
+    let s = settings(h)
+    if i < s.bookmarks.len() { go_to(h, s.bookmarks[i].target) }
+}
+/// Adds the current folder to the bookmarks, or removes it when it is already there.
+pub fn add_bookmark(h: u64) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let path = current_path(h)
+    let added = std.hot.with_box_mut<App, bool>(app_box(h)) { mut a =>
+        let before = a.set.bookmarks.len()
+        a.set.bookmarks.retain({ b => b.target != path })
+        let fresh = a.set.bookmarks.len() == before
+        if fresh { a.set.bookmarks.push(Bookmark { name: a.tabs[a.ui.active].title.clone(), target: path.clone() }) }
+        fresh
+    }
+    say(h, if added { "Bookmark added" } else { "Bookmark removed" })
+    if !commit_settings(h) { say(h, "The bookmark could not be saved") }
+}

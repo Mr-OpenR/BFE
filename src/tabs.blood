@@ -1,0 +1,308 @@
+/// Tabs. Each one hosts its own `IExplorerBrowser`, the file view Windows Explorer itself uses.
+namespace bfe
+
+pub fn tab_count(h: u64) -> u64 needs { Native } { std.hot.with_box<App, u64>(app_box(h)) { a => a.tabs.len() } }
+
+/// Opens `target` (a path, `shell:` name or `::{CLSID}`) in a new, selected tab.
+pub fn open_tab(h: u64, target: str) needs { Native, std.Unsafe } {
+    let pidl = find_pidl(h, target)
+    if pidl == 0 {
+        say(h, "Cannot open $target")
+        return
+    }
+    defer Os.CoTaskMemFree(pidl)
+    let Option.Some(v) = make_view(h) else { return }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.tabs.push(Tab { host: v.host, eb: v.eb, sink: v.sink, cookie: v.cookie, path: target.clone() })
+    }
+    select_tab(h, tab_count(h) - 1)
+    let hr2 = com3(v.eb, 13, pidl, 0)
+    if !hr_ok(hr2) && Os.IsWindow(h) != 0 { say(h, "Cannot open $target: ${error_text(hr2)}") }
+}
+
+@derive(Copy)
+priv struct View { host: u64, eb: u64, sink: u64, cookie: u64 }
+
+/// Creates an empty file view, hidden, that reports to the window `h`.
+priv fn make_view(h: u64) -> Option<View> needs { Native, std.Unsafe } {
+    let host = child(h, "BfePane", "", 0x0200_0000, 0)
+    let eb = create(CLSID_BROWSER, IID_BROWSER)
+    if host == 0 || eb == 0 {
+        report(h, "BFE could not create a file view.", Os.GetLastError().to_u64())
+        return .None
+    }
+    let rc = zalloc(16)
+    defer free(rc)
+    put_rect(rc, Rect { w: 600, h: 400 })
+    // Options come before Initialize, which creates the border they turn off.
+    com2(eb, 11, 0x40)
+    let fs = zalloc(8)
+    defer free(fs)
+    put32(fs, 0, 4)
+    put32(fs, 4, 0x200)
+    let hr = com4(eb, 3, host, rc, fs)
+    if !hr_ok(hr) {
+        release(eb)
+        Os.DestroyWindow(host)
+        report(h, "BFE could not start a file view.", hr)
+        return .None
+    }
+    let ok = Os.ok_ptr().raw()
+    let sink = make_sink(h, host, [ok, ok, Os.nav_done_ptr().raw(), Os.nav_failed_ptr().raw()])
+    let ck = zalloc(8)
+    defer free(ck)
+    com3(eb, 9, sink, ck)
+    .Some(View { host: host, eb: eb, sink: sink, cookie: get32(ck, 0) })
+}
+
+/// Replaces every tab's view, because a shell view keeps the theme it was created with. The old
+/// ones go first: the shell shares one style between all views that are open.
+pub fn renew_views(h: u64) needs { Native, std.Unsafe } {
+    let n = tab_count(h)
+    for i in 0..n {
+        let old = std.hot.with_box_mut<App, Tab>(app_box(h)) { mut a =>
+            let t = a.tabs[i].clone()
+            a.tabs[i].host = 0
+            a.tabs[i].eb = 0
+            t.history = []
+            t
+        }
+        free_tab(old)
+    }
+    for i in 0..n {
+        let Option.Some(v) = make_view(h) else { return }
+        let pidl = std.hot.with_box_mut<App, u64>(app_box(h)) { mut a =>
+            a.tabs[i].host = v.host
+            a.tabs[i].eb = v.eb
+            a.tabs[i].sink = v.sink
+            a.tabs[i].cookie = v.cookie
+            let pidl = if a.tabs[i].at < a.tabs[i].history.len() { a.tabs[i].history[a.tabs[i].at] } else { 0 }
+            a.tabs[i].moving = pidl != 0
+            a.tabs[i].was_at = a.tabs[i].at
+            pidl
+        }
+        let _ = com3(v.eb, 13, pidl, 0)
+    }
+    select_tab(h, ui(h).active)
+}
+
+pub fn select_tab(h: u64, i: u64) needs { Native, std.Unsafe } {
+    if i >= tab_count(h) { return }
+    let old = current(h)
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.ui.active = i
+        a.ui.sel_mark = 0
+    }
+    let now = current(h)
+    if old.host != now.host { Os.ShowWindow(old.host, 0) }
+    layout(h)
+    Os.ShowWindow(now.host, 5)
+    rebuild_bar(h)
+    focus_view(h)
+}
+
+priv fn free_tab(t: Tab) needs { Native, std.Unsafe } {
+    com2(t.eb, 10, t.cookie)
+    com1(t.eb, 4)
+    release(t.eb)
+    free(t.sink)
+    for p in t.history { Os.CoTaskMemFree(p) }
+    Os.DestroyWindow(t.host)
+}
+
+/// Closes a tab; closing the last one closes the window.
+pub fn close_tab(h: u64, i: u64) needs { Native, std.Unsafe } {
+    let n = tab_count(h)
+    if i >= n { return }
+    if n == 1 {
+        Os.PostMessageW(h, 0x10, 0, 0)
+        return
+    }
+    let gone = std.hot.with_box_mut<App, Option<Tab>>(app_box(h)) { mut a =>
+        a.closed.push(a.tabs[i].path.clone())
+        if a.ui.active > i || a.ui.active + 1 == n { a.ui.active = sub(a.ui.active, 1) }
+        (try a.tabs.remove(i)).ok()
+    }
+    if gone is .Some(t) { free_tab(t) }
+    select_tab(h, ui(h).active)
+}
+
+pub fn reopen_tab(h: u64) needs { Native, std.Unsafe } {
+    let p = std.hot.with_box_mut<App, str>(app_box(h)) { mut a => a.closed.pop() ?? "" }
+    if p.len() > 0 { open_tab(h, p) }
+}
+
+pub fn close_all(h: u64) needs { Native, std.Unsafe } {
+    let all = std.hot.with_box_mut<App, Vec<Tab>>(app_box(h)) { mut a => std.mem.replace(mut a.tabs, []) }
+    for t in all { free_tab(t) }
+}
+
+/// `IExplorerBrowserEvents.OnNavigationComplete`: records history and refreshes the chrome.
+@c_fn("bfe_nav_done")
+pub fn nav_done(this: u64, pidl: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let h = get64(this, 8)
+        let host = get64(this, 16)
+        let copy = Os.ILClone(pidl)
+        let title = pidl_name(pidl, NAME_NORMAL)
+        let path = address_of(h, pidl)
+        if path.len() == 0 { path = pidl_name(pidl, NAME_PARSING) }
+        let dropped = std.hot.with_box_mut<App, Vec<u64>>(app_box(h)) { mut a =>
+            record_visit(mut a.tabs, host, copy, title, path)
+        }
+        for p in dropped { Os.CoTaskMemFree(p) }
+        Os.PostMessageW(h, WM_NAVIGATED, 0, 0)
+        0
+    } }
+}
+
+/// Swaps the current tab with its neighbour.
+pub fn move_tab(h: u64, right: bool) needs { Native, std.Unsafe } {
+    let i = ui(h).active
+    let to = if right { i + 1 } else { sub(i, 1) }
+    if to == i || to >= tab_count(h) { return }
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        a.tabs.swap(i, to)
+        a.ui.active = to
+    }
+    rebuild_bar(h)
+}
+
+/// Lists the places this tab has been, newest first.
+pub fn show_visits(h: u64) needs { Native, std.Unsafe } {
+    let (list, at): (Vec<u64>, u64) = std.hot.with_box<App, (Vec<u64>, u64)>(app_box(h)) { a =>
+        if a.ui.active < a.tabs.len() { (a.tabs[a.ui.active].history.clone(), a.tabs[a.ui.active].at) } else { ([], 0) }
+    }
+    let entries: Vec<(u64, str)> = []
+    let i = list.len()
+    while i > 0 && entries.len() < 25 {
+        i -= 1
+        entries.push((C_VISIT + i, "${pidl_name(list[i], NAME_NORMAL)}${if i == at { "\tHere" } else { "" }}"))
+    }
+    let id = popup(h, C_HISTORY, entries)
+    if id < C_VISIT || id - C_VISIT == at { return }
+    let pidl = std.hot.with_box_mut<App, u64>(app_box(h)) { mut a =>
+        let t = a.ui.active
+        a.tabs[t].was_at = a.tabs[t].at
+        a.tabs[t].at = id - C_VISIT
+        a.tabs[t].moving = true
+        a.tabs[t].history[id - C_VISIT]
+    }
+    browse(h, pidl)
+}
+
+/// Adds a visit to the tab's history and returns the ID lists it no longer needs. A back or
+/// forward step replaces the entry it landed on; a new visit drops everything ahead of it.
+priv fn record_visit(mut tabs: Vec<Tab>, host: u64, pidl: u64, title: str, path: str) -> Vec<u64> {
+    let dropped: Vec<u64> = []
+    for t in mut tabs {
+        if t.host != host { continue }
+        t.title = title.clone()
+        t.path = path.clone()
+        if t.moving && t.at < t.history.len() {
+            t.moving = false
+            dropped.push(t.history[t.at])
+            t.history[t.at] = pidl
+            return dropped
+        }
+        let keep = if t.history.len() == 0 { 0 } else { t.at + 1 }
+        while t.history.len() > keep { dropped.push(t.history.pop() ?? 0) }
+        t.history.push(pidl)
+        t.at = t.history.len() - 1
+        return dropped
+    }
+    dropped.push(pidl)
+    dropped
+}
+
+@c_fn("bfe_nav_failed")
+pub fn nav_failed(this: u64, pidl: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let h = get64(this, 8)
+        step_back(h, get64(this, 16))
+        say(h, "Cannot open ${pidl_name(pidl, NAME_NORMAL)}: it is unavailable or access is denied")
+        0
+    } }
+}
+
+/// A step through the history that failed leaves the tab where it was.
+priv fn step_back(h: u64, host: u64) needs { Native } {
+    std.hot.with_box_mut<App, ()>(app_box(h)) { mut a =>
+        for t in mut a.tabs {
+            if t.host != host || !t.moving { continue }
+            t.at = t.was_at
+            t.moving = false
+        }
+    }
+}
+
+pub fn browse(h: u64, pidl: u64) needs { Native, std.Unsafe } {
+    let cur = current(h)
+    if cur.eb == 0 || pidl == 0 { return }
+    let hr = com3(cur.eb, 13, pidl, 0)
+    // Windows may have shown a message meanwhile, and BFE may have been closed behind it.
+    if Os.IsWindow(h) == 0 { return }
+    if !hr_ok(hr) { step_back(h, cur.host) }
+    // 0x800704C7 is the user cancelling, for example a network sign-in.
+    if !hr_ok(hr) && lo(hr) != 0x8007_04C7 { say(h, "Cannot open that location: ${error_text(hr)}") }
+}
+
+pub fn go_to(h: u64, target: str) needs { Native, std.Unsafe } {
+    let pidl = find_pidl(h, target)
+    if pidl == 0 {
+        say(h, "Cannot find $target")
+        return
+    }
+    defer Os.CoTaskMemFree(pidl)
+    browse(h, pidl)
+}
+
+/// Goes one step back or forward through the tab's own history.
+pub fn travel(h: u64, ahead: bool) needs { Native, std.Unsafe } {
+    let cur = current(h)
+    if (ahead && !cur.can_forward) || (!ahead && !cur.can_back) { return }
+    let pidl = std.hot.with_box_mut<App, u64>(app_box(h)) { mut a =>
+        let i = a.ui.active
+        a.tabs[i].was_at = a.tabs[i].at
+        a.tabs[i].at = if ahead { a.tabs[i].at + 1 } else { a.tabs[i].at - 1 }
+        a.tabs[i].moving = true
+        a.tabs[i].history[a.tabs[i].at]
+    }
+    browse(h, pidl)
+}
+
+pub fn current_pidl(h: u64) -> u64 needs { Native } {
+    std.hot.with_box<App, u64>(app_box(h)) { a =>
+        if a.ui.active < a.tabs.len() && a.tabs[a.ui.active].at < a.tabs[a.ui.active].history.len() {
+            a.tabs[a.ui.active].history[a.tabs[a.ui.active].at]
+        } else { 0 }
+    }
+}
+
+pub fn go_up(h: u64) needs { Native, std.Unsafe } {
+    let up = Os.ILClone(current_pidl(h))
+    if up == 0 { return }
+    defer Os.CoTaskMemFree(up)
+    if lo(Os.ILRemoveLastID(up)) != 0 { browse(h, up) }
+}
+
+/// The active tab's `IShellView` or `IFolderView2`; the caller releases it.
+pub fn view_as(h: u64, iid: str) -> u64 needs { Native, std.Unsafe } { com_get(current(h).eb, 17, iid) }
+
+pub fn refresh(h: u64) needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_SHELL_VIEW)
+    defer release(v)
+    if v != 0 { let _ = com1(v, 8) }
+}
+
+pub fn focus_view(h: u64) needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_SHELL_VIEW)
+    defer release(v)
+    if v != 0 { let _ = com2(v, 7, 2) }
+}
+
+pub fn set_view(h: u64, m: ViewMode) needs { Native, std.Unsafe } {
+    let v = view_as(h, IID_FOLDER_VIEW)
+    defer release(v)
+    if v != 0 { let _ = com3(v, 35, m.mode, m.size) }
+}

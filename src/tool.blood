@@ -1,0 +1,459 @@
+/// The tool window: up to three inputs, a virtual results list, and one worker thread.
+///
+/// The worker owns its data and talks to the window only by posting boxed rows and notes. The
+/// shared `ctl` block holds two flags, stop and pause; the window frees it after the worker ends.
+namespace bfe
+
+pub const K_HASH: u64 = 0
+pub const K_DUPES: u64 = 1
+pub const K_SIZES: u64 = 2
+pub const K_FIND: u64 = 3
+pub const K_COMPARE: u64 = 4
+pub const K_RENAME: u64 = 5
+pub const K_PACK: u64 = 6
+pub const K_UNPACK: u64 = 7
+pub const K_COPY: u64 = 8
+pub const K_MOVE: u64 = 9
+pub const K_DRIVES: u64 = 10
+pub const K_LOG: u64 = 11
+pub const K_TAGS: u64 = 12
+pub const K_LINK: u64 = 13
+pub const K_ATTRS: u64 = 14
+
+pub struct Kind { title: str, columns: str, fields: str, start: str, auto: bool = false, pause: bool = false }
+/// Column widths follow the names; field defaults follow `=`. `{dir}` is the current folder and
+/// `{name}` the first selected file. A default starting with `@` adds a folder picker, `?` lists
+/// choices, and `*` hides what is typed.
+const KINDS: [Kind; 15] = [
+    Kind { title: "File hashes", columns: "File:240|Algorithm:90|Hash:620", fields: "", start: "Calculate", auto: true },
+    Kind { title: "Duplicate files", columns: "Name:220|Folder:420|Size:100|Set:60", fields: "Folder=@{dir}|Smallest size in KB=1", start: "Find duplicates", pause: true },
+    Kind { title: "Folder sizes", columns: "Name:260|Size:110|Share:180|Files:80|Folder:320", fields: "Folder=@{dir}", start: "Measure", auto: true, pause: true },
+    Kind { title: "Find with a regular expression", columns: "Name:240|Folder:420|Size:100|Modified:140|Line:60", fields: "Folder=@{dir}|Name matches=.*|Content matches (optional)=", start: "Find", pause: true },
+    Kind { title: "Compare", columns: "Result:160|Item:420|Left:180|Right:180", fields: "Left={0}|Right={1}", start: "Compare" },
+    Kind { title: "Batch rename", columns: "Current name:300|New name:300|Result:260|Folder:320", fields: "Find (regular expression)=(.+)|Replace with ($1 is a group, {n} a number)=$1|Action=?Preview/Rename", start: "Run" },
+    Kind { title: "Create archive", columns: "Item:640|Result:240", fields: "New archive (.zip .7z .tar .tar.gz .tar.bz2 .tar.xz)={dir}\\{name}.{ext}|Password (optional, .zip only)=*", start: "Create" },
+    Kind { title: "Extract archive", columns: "Item:640|Result:240", fields: "Extract to=@{dir}\\{name}|Action=?Extract/List/Test|Only items matching (optional, such as *.txt)=|Password (optional)=*|If a file exists=?Rename/Skip/Replace", start: "Run" },
+    Kind { title: "Copy files", columns: "File:300|Result:220|Size:100|Destination:420", fields: "Copy to=@|If a file exists=?Rename/Skip/Replace|Wait for other queued transfers=?No/Yes", start: "Copy", pause: true },
+    Kind { title: "Move files", columns: "File:300|Result:220|Size:100|Destination:420", fields: "Move to=@|If a file exists=?Rename/Skip/Replace|Wait for other queued transfers=?No/Yes", start: "Move", pause: true },
+    Kind { title: "Drives", columns: "Drive:200|Type:100|File system:90|Used:90|Free:90|Total:90|In use:170|Folder:80", fields: "", start: "Refresh", auto: true },
+    Kind { title: "Activity history", columns: "When:160|What:780", fields: "", start: "Refresh", auto: true },
+    Kind { title: "Tags", columns: "File:300|Tags:560", fields: "Tags, separated by semicolons=|Action=?Add/Replace/Clear/Show", start: "Run" },
+    Kind { title: "Create links", columns: "Link:560|Result:300", fields: "Create in=@{dir}|Kind of link=?Symbolic link/Junction/Hard link", start: "Create" },
+    Kind { title: "Dates and attributes", columns: "File:360|Result:420", fields: "Modified (such as 2026-12-30 14:05, empty keeps it)=|Created (empty keeps it)=|Read-only=?Keep/On/Off|Hidden=?Keep/On/Off", start: "Change" },
+]
+
+@derive(Copy)
+pub struct Bench { hwnd: u64 = 0, owner: u64 = 0, kind: u64 = 0, list: u64 = 0, note: u64 = 0, start: u64 = 0, pause: u64 = 0, ctl: u64 = 0, busy: bool = false, closing: bool = false, font: u64 = 0 }
+pub struct Tool {
+    b: Bench
+    paths: Vec<str>
+    rows: Vec<str> = []
+    labels: Vec<u64> = [], edits: Vec<u64> = []
+    /// A folder button for each edit, or 0.
+    picks: Vec<u64> = []
+}
+pub struct Job { hwnd: u64, kind: u64, ctl: u64, paths: Vec<str>, inputs: Vec<str> }
+
+const WM_ROWS: u64 = 0x8010
+const WM_NOTE: u64 = 0x8011
+const WM_DONE: u64 = 0x8012
+const WM_SHOW: u64 = 0x8013
+const B_START: u64 = 1
+const B_PAUSE: u64 = 3
+const B_PICK: u64 = 100
+
+fn bench(h: u64) -> Bench needs { Native } { std.hot.with_box<Tool, Bench>(app_box(h)) { t => t.b } }
+
+/// True once the user cancels. While paused, waits here.
+pub fn stopped(ctl: u64) -> bool needs { Native, std.Unsafe } {
+    if ctl == 0 { return false }
+    while get32(ctl, 4) != 0 && get32(ctl, 0) == 0 { Os.Sleep(50) }
+    get32(ctl, 0) != 0
+}
+
+/// Sends result rows (tab-separated cells) to the window. An undeliverable box is freed here.
+pub fn emit(j: Job, move rows: Vec<str>) needs { Native } {
+    if rows.len() == 0 { return }
+    let b = std.hot.box_new_shared<Vec<str>>(move rows)
+    // A full message queue empties again as the window catches up; only a closed window refuses for good.
+    while lo(Os.PostMessageW(j.hwnd, WM_ROWS, 0, b)) == 0 {
+        if Os.IsWindow(j.hwnd) == 0 { return std.hot.box_drop<Vec<str>>(b) }
+        Os.Sleep(20)
+    }
+}
+pub fn row(j: Job, text: str) needs { Native } { emit(j, [text.clone()]) }
+pub fn note(j: Job, text: str) needs { Native } {
+    let b = std.hot.box_new_shared<str>(text.clone())
+    if lo(Os.PostMessageW(j.hwnd, WM_NOTE, 0, b)) == 0 { std.hot.box_drop<str>(b) }
+}
+
+/// Asks the main window to open a folder.
+pub fn show_folder(j: Job, path: str) needs { Native } {
+    let b = std.hot.box_new_shared<str>(path.clone())
+    if lo(Os.PostMessageW(j.hwnd, WM_SHOW, 0, b)) == 0 { std.hot.box_drop<str>(b) }
+}
+
+/// Cell text cannot contain the tab that separates cells.
+priv fn cell(line: str, i: u64) -> str {
+    let parts = line.split("\t")
+    if i < parts.len() { parts[i].clone() } else { "" }
+}
+
+pub fn selected_paths(h: u64) -> Vec<str> needs { Native, std.Unsafe } {
+    let out: Vec<str> = []
+    for p in selected_raw(h) {
+        out.push(text_at(p))
+        Os.CoTaskMemFree(p)
+    }
+    out
+}
+
+/// A list of choices, a hidden or an ordinary edit box.
+priv fn field(w: u64, value: str) -> u64 needs { Native, std.Unsafe } {
+    if !value.starts_with("?") {
+        return if value.starts_with("*") { child(w, "EDIT", "", 0x1081_00A0, 0) } else { child(w, "EDIT", if value.starts_with("@") { value[1..value.len()].clone() } else { value }, 0x1081_0080, 0) }
+    }
+    let c = child(w, "COMBOBOX", "", 0x1021_0003, 0)
+    for option in value[1..value.len()].clone().split("/") {
+        let t = wide(option)
+        let _ = Os.SendMessageW(c, 0x143, 0, t)
+        free(t)
+    }
+    let _ = Os.SendMessageW(c, 0x14E, 0, 0)
+    c
+}
+
+priv fn choose(c: u64, text: str) needs { Native, std.Unsafe } {
+    let t = wide(text)
+    defer free(t)
+    let _ = Os.SendMessageW(c, 0x14D, std.u64.MAX, t)
+}
+
+/// Asks for a folder with Windows' own dialog; empty when cancelled.
+pub fn pick_folder(owner: u64) -> str needs { Native, std.Unsafe } {
+    let d = create("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}", "{D57C7288-D4AD-4768-BE02-9D969532D960}")
+    defer release(d)
+    // Folders only, and only ones with a real path.
+    if d == 0 || !hr_ok(com2(d, 9, 0x60)) || !hr_ok(com2(d, 3, owner)) { return "" }
+    let item = com_out(d, 20)
+    defer release(item)
+    item_name(item, NAME_FILESYSTEM)
+}
+
+pub fn open_tool(h: u64, kind: u64) needs { Native, std.Unsafe } {
+    let paths = selected_paths(h)
+    let dir = pidl_name(current_pidl(h), NAME_FILESYSTEM)
+    let needs_files = kind == K_HASH || kind == K_RENAME || kind == K_PACK || kind == K_UNPACK || kind == K_COPY || kind == K_MOVE || kind >= K_TAGS
+    if needs_files && paths.len() == 0 { return say(h, "Select the files to work on first") }
+    let name = if paths.len() > 0 { archive_stem(base_name(paths[0])) } else { "archive" }
+    let first = if paths.len() > 0 { paths[0].clone() } else { "" }
+    let second = if paths.len() > 1 { paths[1].clone() } else { "" }
+    let k = KINDS[kind].clone()
+    let set = settings(h)
+    let cls = wide("BfeTool")
+    let title = wide("${k.title} - BFE")
+    let w = Os.CreateWindowExW(0, cls, title, 0x02CF_0000, 0x8000_0000, 0x8000_0000, 980, 560, 0, 0, Os.GetModuleHandleW(0), 0)
+    free(cls)
+    free(title)
+    if w == 0 { return }
+    let u = ui(h)
+    let f = make_font(u.dpi, 14, "Segoe UI")
+    let t = Tool { b: Bench { hwnd: w, owner: h, kind: kind, ctl: zalloc(8), font: f }, paths: move paths }
+    if k.fields.len() > 0 {
+        for spec in k.fields.split("|") {
+            let at = spec.find("=") ?? spec.len()
+            let value = spec[std.num.min(at + 1, spec.len())..spec.len()].clone().replace("{dir}", dir).replace("{name}", name).replace("{ext}", set.archive).replace("{0}", first).replace("{1}", second)
+            t.labels.push(child(w, "STATIC", spec[0..at].clone(), 0x1000_4200, 0))
+            t.picks.push(if value.starts_with("@") { child(w, "BUTTON", "Browse", 0x1001_0000, B_PICK + t.edits.len()) } else { 0 })
+            t.edits.push(field(w, value))
+        }
+    }
+    t.b.start = child(w, "BUTTON", k.start, 0x1001_0000, B_START)
+    t.b.pause = child(w, "BUTTON", "Pause", if k.pause { 0x1801_0000 } else { 0x0801_0000 }, B_PAUSE)
+    t.b.note = child(w, "STATIC", "", 0x1000_4280, 0)
+    // Report view, virtual rows, full names always shown as selected.
+    t.b.list = child(w, "SysListView32", "", 0x1001_1009, 0)
+    let b = t.b
+    let kids: Vec<u64> = [t.b.start, t.b.pause, t.b.note, t.b.list]
+    for e in t.edits { kids.push(e) }
+    for e in t.picks { if e != 0 { kids.push(e) } }
+    for e in t.labels { kids.push(e) }
+    if u.dark {
+        let header = Os.SendMessageW(t.b.list, 0x101F, 0, 0)
+        let look = wide("DarkMode_ItemsView")
+        Os.SetWindowTheme(header, look, 0)
+        free(look)
+        Os.SetWindowLongPtrW(t.b.list, neg(4), Os.listproc_ptr().raw())
+    }
+    let choices: Vec<u64> = []
+    if kind == K_COPY || kind == K_MOVE {
+        choose(t.edits[1], set.conflict)
+        if set.queue { choose(t.edits[2], "Yes") }
+    }
+    if k.fields.contains("?") { for e in t.edits { if class_name(e) == "ComboBox" { choices.push(e) } } }
+    Os.SetWindowLongPtrW(w, neg(21), std.hot.box_new<Tool>(move t))
+    let theme = wide(if u.dark { "DarkMode_Explorer" } else { "Explorer" })
+    for c in kids {
+        let _ = Os.SendMessageW(c, 0x30, f, 1)
+        Os.SetWindowTheme(c, theme, 0)
+    }
+    free(theme)
+    if u.dark {
+        let combo = wide("DarkMode_CFD")
+        for c in choices { Os.SetWindowTheme(c, combo, 0) }
+        free(combo)
+    }
+    title_bar(w, u.dark)
+    let c = colors(u)
+    let _ = Os.SendMessageW(b.list, 0x1036, 0x1_0020, 0x1_0020)
+    let _ = Os.SendMessageW(b.list, 0x1001, 0, c.bar)
+    let _ = Os.SendMessageW(b.list, 0x1026, 0, c.bar)
+    let _ = Os.SendMessageW(b.list, 0x1024, 0, c.text)
+    let i: u64 = 0
+    for spec in k.columns.split("|") {
+        let at = spec.find(":") ?? spec.len()
+        let col = zalloc(56)
+        let head = wide(spec[0..at].clone())
+        put32(col, 0, 6)
+        put32(col, 8, px(u, std.num.parse_u64(spec[(at + 1)..spec.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 100 }))
+        put64(col, 16, head)
+        let _ = Os.SendMessageW(b.list, 0x1061, i, col)
+        free(head)
+        free(col)
+        i += 1
+    }
+    tool_layout(w)
+    Os.ShowWindow(w, 5)
+    if k.auto { start_job(w) }
+}
+
+priv fn tool_layout(h: u64) needs { Native, std.Unsafe } {
+    let b = bench(h)
+    let (labels, edits, picks): (Vec<u64>, Vec<u64>, Vec<u64>) = std.hot.with_box<Tool, (Vec<u64>, Vec<u64>, Vec<u64>)>(app_box(h)) { t => (t.labels.clone(), t.edits.clone(), t.picks.clone()) }
+    let u = ui(b.owner)
+    let c = client(h)
+    let g = px(u, 10)
+    let y = g
+    let label_w = std.num.min(px(u, 300), c.w / 3)
+    for i in 0..edits.len() {
+        place(labels[i], Rect { x: g, y: y, w: label_w, h: px(u, 26) })
+        let side = if picks[i] != 0 { px(u, 88) } else { 0 }
+        // For a list of choices the height includes its open list.
+        place(edits[i], Rect { x: g + label_w, y: y, w: sub(c.w, label_w + g * 2 + side), h: px(u, if class_name(edits[i]) == "ComboBox" { 200 } else { 26 }) })
+        if side > 0 { place(picks[i], Rect { x: sub(c.w, g + px(u, 80)), y: y, w: px(u, 80), h: px(u, 26) }) }
+        y += px(u, 32)
+    }
+    place(b.start, Rect { x: g, y: y, w: px(u, 130), h: px(u, 30) })
+    place(b.pause, Rect { x: g * 2 + px(u, 130), y: y, w: px(u, 90), h: px(u, 30) })
+    place(b.note, Rect { x: g * 3 + px(u, 220), y: y, w: sub(c.w, g * 4 + px(u, 220)), h: px(u, 30) })
+    y += px(u, 40)
+    place(b.list, Rect { x: 0, y: y, w: c.w, h: sub(c.h, y) })
+}
+
+/// Starts the worker, or asks a running one to stop.
+priv fn start_job(h: u64) needs { Native, std.Unsafe } {
+    let b = bench(h)
+    if b.busy {
+        put32(b.ctl, 0, 1)
+        return set_text(b.note, "Stopping")
+    }
+    let edits = std.hot.with_box<Tool, Vec<u64>>(app_box(h)) { t => t.edits.clone() }
+    let inputs: Vec<str> = []
+    // Spaces count in patterns and passwords, and are strays at the ends of anything else.
+    let labels = KINDS[b.kind].fields.split("|")
+    for i in 0..edits.len() {
+        let text = window_text(edits[i])
+        let exact_text = labels[i].starts_with("Find") || labels[i].starts_with("Replace") || labels[i].starts_with("Password") || labels[i].contains(" matches")
+        inputs.push(if exact_text { text } else { text.trim() })
+    }
+    let paths = std.hot.with_box_mut<Tool, Vec<str>>(app_box(h)) { mut t =>
+        t.rows = []
+        t.b.busy = true
+        t.paths.clone()
+    }
+    put64(b.ctl, 0, 0)
+    let _ = Os.SendMessageW(b.list, 0x102F, 0, 0)
+    set_text(b.start, "Cancel")
+    Os.EnableWindow(b.pause, 1)
+    set_text(b.note, "Working")
+    let job = std.hot.box_new_shared<Job>(Job { hwnd: h, kind: b.kind, ctl: b.ctl, paths: move paths, inputs: move inputs })
+    let t = Os.CreateThread(0, 0, Os.worker_ptr().raw(), job, 0, 0)
+    if t == 0 {
+        std.hot.box_drop<Job>(job)
+        job_done(h)
+        return set_text(b.note, "Windows could not start a worker thread")
+    }
+    Os.CloseHandle(t)
+}
+
+pub fn tools_busy() -> bool needs { Native, std.Unsafe } {
+    for w in own_windows("BfeTool") { if bench(w).busy { return true } }
+    false
+}
+
+priv fn job_done(h: u64) needs { Native, std.Unsafe } {
+    let b = bench(h)
+    std.hot.with_box_mut<Tool, ()>(app_box(h)) { mut t => t.b.busy = false }
+    set_text(b.start, KINDS[b.kind].start)
+    set_text(b.pause, "Pause")
+    Os.EnableWindow(b.pause, 0)
+    if b.closing { Os.DestroyWindow(h) }
+}
+
+@c_fn("bfe_worker")
+pub fn worker(raw: u64) -> u64 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Native } {
+        Os.OleInitialize(0)
+        let j = std.hot.box_into_inner<Job>(raw)
+        // One step below normal: other programs come first, but copies still run at full speed.
+        if load_settings().background { Os.SetThreadPriority(Os.GetCurrentThread(), neg(1)) }
+        run_job(j)
+        let _ = Os.PostMessageW(j.hwnd, WM_DONE, 0, 0)
+        Os.OleUninitialize()
+        0
+    } } }
+}
+
+@c_fn("bfe_toolproc")
+pub fn toolproc(h: u64, m64: u64, w: u64, l: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let m = lo(m64)
+        if app_box(h) == 0 { return Os.DefWindowProcW(h, m, w, l) }
+        let b = bench(h)
+        if m == 0x05 { tool_layout(h) }
+        if m == 0x14 { return fill_back(h, w, ui(b.owner)) }
+        if m == 0x133 || m == 0x134 || m == 0x138 { return tool_colors(ui(b.owner), w, m == 0x138) }
+        if m == 0x111 && (w >> 16) == 0 {
+            if (w & 0xFFFF) == B_START || (w & 0xFFFF) == 1 { start_job(h) }
+            if (w & 0xFFFF) == 2 { let _ = Os.PostMessageW(h, 0x10, 0, 0) }
+            if (w & 0xFFFF) >= B_PICK {
+                let edit = std.hot.with_box<Tool, u64>(app_box(h)) { t => t.edits[(w & 0xFFFF) - B_PICK] }
+                let dir = pick_folder(h)
+                if dir.len() > 0 { set_text(edit, dir) }
+            }
+            if (w & 0xFFFF) == B_PAUSE && b.busy {
+                let on = get32(b.ctl, 4) == 0
+                put32(b.ctl, 4, if on { 1 } else { 0 })
+                set_text(b.pause, if on { "Resume" } else { "Pause" })
+            }
+            return 0
+        }
+        if m == WM_ROWS {
+            let more = std.hot.box_into_inner<Vec<str>>(l)
+            let n = std.hot.with_box_mut<Tool, u64>(app_box(h)) { mut t =>
+                t.rows.append_cloned(more)
+                t.rows.len()
+            }
+            let _ = Os.SendMessageW(b.list, 0x102F, n, 2)
+            return 0
+        }
+        if m == WM_NOTE {
+            set_text(b.note, std.hot.box_into_inner<str>(l))
+            return 0
+        }
+        if m == WM_SHOW {
+            open_tab(b.owner, std.hot.box_into_inner<str>(l))
+            return 0
+        }
+        if m == WM_DONE {
+            if !b.closing && settings(b.owner).flash && Os.GetForegroundWindow() != h { Os.FlashWindow(h, 1) }
+            job_done(h)
+            return 0
+        }
+        if m == 0x4E && get32(l, 16) == 0xFFFF_FF4F { // LVN_GETDISPINFOW
+            if (get32(l, 24) & 1) != 0 { fill_cell(h, l) }
+            return 0
+        }
+        if m == 0x4E && get32(l, 16) == 0xFFFF_FFFD && get64(l, 0) == b.list { // NM_DBLCLK
+            open_row(h, get32(l, 24))
+            return 0
+        }
+        if m == 0x10 {
+            if b.busy {
+                std.hot.with_box_mut<Tool, ()>(app_box(h)) { mut t => t.b.closing = true }
+                put32(b.ctl, 0, 1)
+            } else { Os.DestroyWindow(h) }
+            return 0
+        }
+        if m == 0x82 { // WM_NCDESTROY
+            let raw = app_box(h)
+            Os.SetWindowLongPtrW(h, neg(21), 0)
+            free(b.ctl)
+            Os.DeleteObject(b.font)
+            std.hot.box_drop<Tool>(raw)
+            return 0
+        }
+        Os.DefWindowProcW(h, m, w, l)
+    } }
+}
+
+/// Windows has a dark header background but no dark header text, so this draws the text white.
+@c_fn("bfe_listproc")
+pub fn listproc(w: u64, m: u64, wp: u64, lp: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        if lo(m) == 0x4E && get32(lp, 16) == 0xFFFF_FFF4 && class_name(get64(lp, 0)) == "SysHeader32" { // NM_CUSTOMDRAW
+            let stage = get32(lp, 24)
+            if stage == 1 { return 0x20 }
+            if stage == 0x1_0001 {
+                Os.SetTextColor(get64(lp, 32), 0xFFFFFF)
+                return 0
+            }
+        }
+        // The class still holds the list's own procedure.
+        Os.CallWindowProcW(Os.GetClassLongPtrW(w, neg(24)), w, lo(m), wp, lp)
+    } }
+}
+
+/// WM_ERASEBKGND in the theme's own colour.
+pub fn fill_back(h: u64, dc: u64, u: Ui) -> u64 needs { Native, std.Unsafe } {
+    let br = Os.CreateSolidBrush(colors(u).bg)
+    let r = zalloc(16)
+    put_rect(r, client(h))
+    Os.FillRect(dc, r, br)
+    Os.DeleteObject(br)
+    free(r)
+    1
+}
+
+pub fn tool_colors(u: Ui, dc: u64, label: bool) -> u64 needs { Native } {
+    let t = colors(u)
+    let back = if label { t.bg } else { t.field }
+    Os.SetTextColor(dc, t.text)
+    Os.SetBkColor(dc, back)
+    Os.SetDCBrushColor(dc, back)
+    Os.GetStockObject(18)
+}
+
+priv fn fill_cell(h: u64, info: u64) needs { Native, std.Unsafe } {
+    let (i, col) = (get32(info, 28), get32(info, 32))
+    let s = std.hot.with_box<Tool, str>(app_box(h)) { t => if i < t.rows.len() { cell(t.rows[i], col) } else { "" } }
+    let out = get64(info, 48)
+    let cap = get32(info, 56)
+    if out == 0 || cap == 0 { return }
+    let w = wide(s)
+    let n: u64 = 0
+    while n + 1 < cap && get16(w, n * 2) != 0 {
+        put16(out, n * 2, get16(w, n * 2))
+        n += 1
+    }
+    put16(out, n * 2, 0)
+    free(w)
+}
+
+/// Shows a result in the main window. Results name their folder in the "Folder" column.
+priv fn open_row(h: u64, i: u64) needs { Native, std.Unsafe } {
+    let b = bench(h)
+    let line = std.hot.with_box<Tool, str>(app_box(h)) { t => if i < t.rows.len() { t.rows[i].clone() } else { "" } }
+    let at: u64 = 0
+    for spec in KINDS[b.kind].columns.split("|") {
+        if spec.starts_with("Folder:") {
+            let dir = cell(line, at)
+            if dir.len() > 0 {
+                reveal(b.owner, dir, cell(line, 0))
+                let _ = Os.SetForegroundWindow(b.owner)
+            }
+            return
+        }
+        at += 1
+    }
+}
