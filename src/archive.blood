@@ -297,9 +297,12 @@ pub fn job_pack(j: Job) needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env } {
 }
 
 priv fn write_archive(j: Job, l: Lib, a: u64, low: str, password: str, part: str, base: str) -> str needs { Native, std.Unsafe } {
-    let ext = narrow(low_ext(low))
+    let kind = low_ext(low)
+    if kind == "x.unknown" { return "use .zip, .7z, .tar, .tar.gz, .tar.bz2 or .tar.xz" }
+    let ext = narrow(kind)
     defer free(ext)
-    if bad(a2(l, "archive_write_set_format_filter_by_ext", a, ext)) { return "use .zip, .7z, .tar, .tar.gz, .tar.bz2 or .tar.xz" }
+    // A warning counts too: a libarchive without bzip2 would run any bzip2 program it finds, which can hang.
+    if int(a2(l, "archive_write_set_format_filter_by_ext", a, ext)) != 0 { return "this version of Windows cannot create this type of archive" }
     let options = narrow(if password.len() > 0 { "hdrcharset=UTF-8,zip:encryption=aes256" } else { "hdrcharset=UTF-8" })
     defer free(options)
     let set = a2(l, "archive_write_set_options", a, options)

@@ -118,7 +118,7 @@ A preview needs a handler for that type in Windows. Office previews came from th
 
 | Feature | Status | Method | Tested | Known limits |
 |---|---|---|---|---|
-| Create ZIP, 7z, TAR, gzip, bzip2, xz | Complete | Windows' libarchive | Auto | |
+| Create ZIP, 7z, TAR, gzip, bzip2, xz | Complete | Windows' libarchive | Auto | bzip2 and xz only where Windows' libarchive includes them. Otherwise BFE says so. |
 | Extract, list, test | Complete | Windows' libarchive | Auto | |
 | Extract chosen files | Complete | Pattern | Auto | |
 | ZIP passwords | Complete | AES-256 in Windows' libarchive | Auto | File names stay readable. No 7z passwords. |

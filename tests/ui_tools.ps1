@@ -23,9 +23,11 @@ Fill @($null, 0); Start-Tool; Check 'copy again renames' (Test-Path "$dst\one (2
 Set-Content "$dst\one.txt" 'old'; Fill @($null, 2); Start-Tool; Check 'copy again replaces' ((Get-Content "$dst\one.txt")[1] -eq 'beta 42')
 Check 'no temporary files are left' (!(Get-ChildItem $dst -Recurse -Filter *.bfe-part))
 Fill @("$src\sub"); Start-Tool; Check-Note 'a folder cannot go inside itself' '*inside itself'; Close-Tool
+$cannot = @() # Older versions of Windows have no bzip2 or xz.
 foreach ($ext in 'zip', '7z', 'tar', 'tar.gz', 'tar.bz2', 'tar.xz') {
     $arc = "$box\$uni.$ext"
     Open-Tool 6; Fill @($arc); Start-Tool; $made = Note; Close-Tool
+    if ($ext -in 'tar.bz2', 'tar.xz' -and $made -eq 'No archive was created: this version of Windows cannot create this type of archive') { $cannot += $ext; Check "$ext is refused and leaves nothing" (!(Get-ChildItem $box -Filter "*.$ext*")); continue }
     Check "create $ext ($made)" (Test-Path -LiteralPath $arc)
 }
 Open-Tool 6; Fill @("$box\locked.zip", 'secret'); Start-Tool; Check-Note 'create encrypted zip' 'Created*'; Close-Tool
@@ -35,6 +37,7 @@ $fs = [IO.File]::Create("$box\evil.zip"); $z = New-Object IO.Compression.ZipArch
 foreach ($n in '../escape.txt', 'C:/abs.txt', '/root.txt', 'ok.txt', 'a:stream', 'con.txt', 'sub/../../up.txt') { $w = New-Object IO.StreamWriter $z.CreateEntry($n).Open(); $w.Write('x'); $w.Dispose() }
 $z.Dispose(); $fs.Dispose()
 foreach ($ext in 'zip', '7z', 'tar', 'tar.gz', 'tar.bz2', 'tar.xz', 'locked') {
+    if ($ext -in $cannot) { continue }
     $d1 = "$box\one-$ext"; New-Item -ItemType Directory $d1 | Out-Null
     if ($ext -eq 'locked') { Move-Item "$box\arcs\locked.zip" $d1 } else { Move-Item -LiteralPath "$box\arcs\$uni.$ext" $d1 }
     Go $d1; Select-All; Open-Tool 7
