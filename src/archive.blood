@@ -108,12 +108,27 @@ pub fn archive_stem(name: str) -> str {
 /// `mark` is the archive's own "from the internet" mark, passed on to every extracted file.
 struct Counts { files: u64 = 0, bytes: u64 = 0, trouble: u64 = 0, mark: str = "" }
 
+/// Adds only the filters built into this libarchive. For the others it would run a program found on the search path.
+priv fn own_filters(l: Lib, a: u64) needs { Native, std.Unsafe } {
+    for f in ["compress", "gzip", "bzip2", "lzma", "xz", "lzip", "zstd", "lz4", "uu", "rpm"] {
+        let n = narrow("archive_read_support_filter_$f")
+        let add = Os.GetProcAddress(l.dll, n)
+        free(n)
+        // Older versions of Windows lack the newest filters.
+        if add == 0 { continue }
+        // A warning means an outside program, but the filter is added all the same, so try it on a spare reader first.
+        let spare = Fp.f0(at(l, "archive_read_new"))
+        if int(Fp.f1(add, spare)) == 0 { let _ = Fp.f1(add, a) }
+        let _ = a1(l, "archive_read_free", spare)
+    }
+}
+
 /// Lists, tests or extracts one archive. Every problem gets a row and is counted.
 priv fn read_archive(j: Job, l: Lib, path: str, mode: str, folder: str) -> Counts needs { Native, std.Unsafe } {
     let c = Counts {}
     let a = Fp.f0(at(l, "archive_read_new"))
     defer { let _ = a1(l, "archive_read_free", a) }
-    let _ = a1(l, "archive_read_support_filter_all", a)
+    own_filters(l, a)
     let _ = a1(l, "archive_read_support_format_all", a)
     if input(j, 3).len() > 0 {
         let pass = narrow(input(j, 3))

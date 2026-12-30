@@ -53,6 +53,15 @@ foreach ($ext in 'zip', '7z', 'tar', 'tar.gz', 'tar.bz2', 'tar.xz', 'locked') {
 New-Item -ItemType Directory "$box\evil" | Out-Null; Move-Item "$box\evil.zip" "$box\evil"
 Go "$box\evil"; Select-All; Open-Tool 7; Fill @("$box\out-evil\in"); Start-Tool; Check-Note 'unsafe names are left out' '1 item extracted*6 problems'; Close-Tool
 Check 'nothing escapes the destination' ((Get-ChildItem "$box\out-evil" -Recurse -File).Name -eq 'ok.txt' -and !(Test-Path "$box\escape.txt") -and !(Test-Path "$box\out-evil\up.txt"))
+# Programs named like the ones libarchive runs for formats it lacks, in the first folder Windows searches. None may run.
+Add-Type 'public static class Fake { public static void Main() { System.IO.File.WriteAllText(System.Reflection.Assembly.GetExecutingAssembly().Location + ".ran", ""); } }' -OutputAssembly "$app\lzop.exe" -OutputType ConsoleApplication
+Copy-Item "$app\lzop.exe" "$app\bzip2.exe"; Copy-Item "$app\lzop.exe" "$app\xz.exe"
+& "$app\lzop.exe" | Out-Null; Check 'the planted program works' (Test-Path "$app\lzop.exe.ran"); Remove-Item "$app\*.ran"
+New-Item -ItemType Directory "$box\planted" | Out-Null
+$starts = @{ 'a.tar.bz2' = 0x42, 0x5A, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59; 'a.tar.xz' = 0xFD, 0x37, 0x7A, 0x58, 0x5A, 0; 'a.tar.lzo' = 0x89, 0x4C, 0x5A, 0x4F, 0, 0x0D, 0x0A, 0x1A, 0x0A }
+foreach ($n in $starts.Keys) { [IO.File]::WriteAllBytes("$box\planted\$n", [byte[]]($starts[$n] + @(0) * 600)) }
+Go "$box\planted"; Select-All; Open-Tool 7; Fill @("$box\out-planted", 0); Start-Tool; Check-Note 'damaged and unsupported archives are refused' '0 items extracted*3 problems'; Close-Tool
+Check 'no outside program is run for an archive' (!(Test-Path "$app\*.ran"))
 Go "$box\out-zip"; Select-All
 Open-Tool 4; Fill @($src, "$box\out-7z"); Start-Tool; Check-Note 'equal folders compare equal' '4 files the same, 0 differences'
 Set-Content "$box\out-7z\one.txt" "alpha`r`nbeta 43`r`ngamma"; Set-Content "$box\out-7z\new.txt" 'n'; Start-Tool; Check-Note 'folder differences' '3 files the same, 2 differences'
