@@ -31,7 +31,8 @@ Fill @("$box\unzipped", 0); Start-Tool; Check 'a damaged file is not left behind
 
 # Every other archive format: written by BFE, then read back by it.
 New-Item -ItemType Directory "$box\fmt", "$box\made" | Out-Null; foreach ($x in '7z', 'tar', 'tar.gz', 'tar.bz2', 'tar.xz') {
-    Go $from; Select-All; Open-Tool 6; Fill @("$box\made\x.$x"); Start-Tool; Close-Tool
+    Go $from; Select-All; Open-Tool 6; Fill @("$box\made\x.$x"); Start-Tool; $made = Note; Close-Tool
+    if ($x -in 'tar.bz2', 'tar.xz' -and $made -eq 'No archive was created: this version of Windows cannot create this type of archive') { continue } # ui_tools checks this
     New-Item -ItemType Directory "$box\fmt\$x" | Out-Null; Move-Item "$box\made\x.$x" "$box\fmt\$x"
     Go "$box\fmt\$x"; Select-All; Open-Tool 7; Fill @("$box\out\$x", 0); Start-Tool; Close-Tool
     Check "$x comes back whole" ((Get-FileHash "$box\out\$x\noise.bin" -ErrorAction SilentlyContinue).Hash -eq (Get-FileHash "$from\noise.bin").Hash -and (Get-Content "$box\out\$x\a.txt" -ErrorAction SilentlyContinue) -eq 'a')

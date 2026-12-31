@@ -23,6 +23,7 @@
   never when both paths lead to the same file.
 - **Starting programs:** BFE starts Windows' tools by their full path, and loads DLLs named in its import table
   from System32 only. A file of the same name in the current folder or in Downloads is not used.
+  Opening or creating an archive never starts a program.
 - **Names BFE cannot represent exactly** are listed but never changed.
 
 ## Limits
